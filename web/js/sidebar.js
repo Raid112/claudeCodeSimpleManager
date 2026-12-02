@@ -34,6 +34,28 @@ function wiPartitionWorkItems(items) {
     };
 }
 
+/** Short task numbers, the same sequence as terminal/work_items.task_numbers: open items only,
+ * active ones 1..N by sort_order, waiting ones continue at N+1. Plain object id -> number. */
+function wiTaskNumbers(items) {
+    const bySort = (a, b) => (a.sort_order || 0) - (b.sort_order || 0);
+    const open = (items || []).filter(it => !it.done && !it.merged_into);
+    const ordered = [
+        ...open.filter(it => it.workflow_state !== 'waiting').sort(bySort),
+        ...open.filter(it => it.workflow_state === 'waiting').sort(bySort),
+    ];
+    const out = {};
+    ordered.forEach((it, i) => { out[it.id] = i + 1; });
+    return out;
+}
+
+/** Ids open in the previous snapshot and done in the next: a task completed outside the
+ * sidebar button (a Claude tab calling complete_task). The first load has no previous
+ * snapshot, so it closes nothing. */
+function wiNewlyDoneIds(prevItems, nextItems) {
+    const wasOpen = new Set((prevItems || []).filter(it => !it.done && !it.merged_into).map(it => it.id));
+    return (nextItems || []).filter(it => it.done && !it.merged_into && wasOpen.has(it.id)).map(it => it.id);
+}
+
 class Sidebar {
     constructor(container, app) {
         this.container = container;
@@ -97,6 +119,21 @@ class Sidebar {
         return 'TODO';
     }
 
+    /** A descrição do item sob o título: duas linhas no card, o texto (cortado) no tooltip.
+     * Texto escrito por um modelo cai aqui: tudo passa pelo _esc, inclusive o title=. */
+    _descLine(it) {
+        const text = (it.description || '').trim();
+        if (!text) return '';
+        const cut = (s, n) => (s.length > n ? s.slice(0, n) + '…' : s);
+        return `<div class="wi-desc" data-descwi="${it.id}" title="${this._esc(cut(text, 600))}">${this._esc(cut(text, 240))}</div>`;
+    }
+
+    /** "CM-4" chip: the short name Caio says to a Claude tab. Empty when the item has no number. */
+    _numChip(n) {
+        if (!n) return '';
+        return `<span class="wi-num" title="diga 'CM-${n}' ou 'tarefa ${n}' para o Claude">CM-${n}</span>`;
+    }
+
     _esc(s) {
         return (s || '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
     }
@@ -153,6 +190,7 @@ class Sidebar {
         const partition = wiPartitionWorkItems(allItems);
         const items = partition.active;
         const waitingItems = partition.waiting;
+        this._numbers = wiTaskNumbers(allItems);
         items.sort((a, b) => (a.sort_order || 0) - (b.sort_order || 0));
         waitingItems.sort((a, b) => (a.sort_order || 0) - (b.sort_order || 0));
 
@@ -224,11 +262,12 @@ class Sidebar {
             html += `<div class="wi-top" data-lockwi="${it.id}" title="${isLocked ? 'clique para destravar (mostra todas as abas)' : 'clique para travar: só as abas deste item ficam expandidas'}">`;
             html += `<span class="pri" title="arraste para repriorizar">${idx + 1}</span>`;
             html += `<div class="wi-body">`;
-            html += `<div class="l1"><span class="wi-key">${this._esc(this._keyLabel(it))}</span>${statusPill}${woke}`;
+            html += `<div class="l1">${this._numChip((this._numbers || {})[it.id])}<span class="wi-key">${this._esc(this._keyLabel(it))}</span>${statusPill}${woke}`;
             html += `<span class="due ${due.cls}">${due.txt}</span></div>`;
             const renameAttr = (it.source === 'manual' || it.source === 'teams')
                 ? ` data-renamewi="${it.id}" title="duplo-clique para renomear"` : '';
             html += `<div class="wi-title"${renameAttr}>${titleLine}</div>`;
+            html += this._descLine(it);
             html += `</div><svg class="wi-wait" viewBox="0 0 20 20" title="aguardar resposta (some da barra, mantém o cache; volta sozinho quando responderem)" data-waitwi="${it.id}"><use href="#i-wait"/></svg>`;
             html += `<svg class="wi-done" viewBox="0 0 20 20" title="concluir work item (fecha todas as abas dele)" data-complete="${it.id}"><use href="#i-check"/></svg>`;
             html += `<span class="wi-dot ${dot}"></span></div>`;
@@ -243,7 +282,9 @@ class Sidebar {
                 html += `</div>`;
             }
             const label = it.source === 'jira' ? '＋ nova aba nesta issue' : '＋ nova aba';
-            html += `<div class="addSess" data-additem="${it.id}">${label}</div>`;
+            const addDesc = it.description ? ''
+                : `<span class="addDesc" data-adddesc="${it.id}" title="escrever uma descrição para este item">＋ descrição</span>`;
+            html += `<div class="addSess" data-additem="${it.id}">${label}${addDesc}</div>`;
             html += `</div>`;
         });
         return html;
@@ -261,11 +302,12 @@ class Sidebar {
             html += `<div class="wi wi-waiting" data-wi="${it.id}" style="--c:${color}">`;
             html += `<div class="wi-top">`;
             html += `<span class="wait-pulse d-waiting"></span>`;
-            html += `<div class="wi-body"><div class="l1"><span class="wi-key">${this._esc(this._keyLabel(it))}</span>`;
+            html += `<div class="wi-body"><div class="l1">${this._numChip((this._numbers || {})[it.id])}<span class="wi-key">${this._esc(this._keyLabel(it))}</span>`;
             const auto = it.source === 'teams' && (it.external_key || '').startsWith('teams:');
             html += `<span class="wait-label" title="${auto ? 'volta sozinho quando a pessoa responder' : 'sem sinal de resposta: retome pela seta'}">`
                 + `${auto ? 'aguardando resposta' : 'aguardando'}</span><span class="wait-since">há ${since}</span></div>`;
             html += `<div class="wi-title">${this._esc(it.title)}</div>`;
+            html += this._descLine(it);
             html += `<div class="wait-meta"><span>${tabs}</span>${this._waitingCacheSummary(sess)}</div></div>`;
             html += `<svg class="wi-resume" viewBox="0 0 20 20" title="retomar agora (revela as abas)" data-resumewi="${it.id}"><use href="#i-play"/></svg>`;
             html += `<svg class="wi-done" viewBox="0 0 20 20" title="concluir work item (fecha todas as abas dele)" data-complete="${it.id}"><use href="#i-check"/></svg>`;
@@ -353,6 +395,16 @@ class Sidebar {
             el.addEventListener('contextmenu', start);
         });
 
+        // descrição: duplo-clique edita; "＋ descrição" (item sem nenhuma) abre o mesmo editor
+        q('.wi-desc[data-descwi]').forEach(el => el.addEventListener('dblclick', (e) => {
+            e.preventDefault(); e.stopPropagation();
+            this._startEditDescription(el.dataset.descwi);
+        }));
+        q('.addDesc[data-adddesc]').forEach(el => el.addEventListener('click', (e) => {
+            e.stopPropagation();
+            this._startEditDescription(el.dataset.adddesc);
+        }));
+
         // complete work item (hover check)
         q('.wi-done[data-complete]').forEach(el => el.addEventListener('click', (e) => {
             e.stopPropagation();
@@ -378,7 +430,8 @@ class Sidebar {
         // Ignora cliques nos ícones (arquivar/concluir) e no título (renomear).
         q('.wi-top[data-lockwi]').forEach(el => el.addEventListener('click', (e) => {
             // .pri é a alça de arraste (repriorizar); svg são aguardar/concluir; .wi-title renomeia.
-            if (e.target.closest('svg') || e.target.closest('.wi-title') || e.target.closest('.pri')) return;
+            if (e.target.closest('svg') || e.target.closest('.wi-title') || e.target.closest('.wi-desc')
+                || e.target.closest('.pri')) return;
             this.app.ackWorkItemWake(el.dataset.lockwi);   // "↩ fulano respondeu" já foi visto
             this.app.toggleLockedItem(el.dataset.lockwi);
         }));
@@ -486,6 +539,46 @@ class Sidebar {
         input.addEventListener('click', (e) => e.stopPropagation());
     }
 
+    /** Editor da descrição dentro do card. Enter salva, Shift+Enter quebra a linha, Esc
+     * cancela; salvar vazio apaga a descrição. */
+    _startEditDescription(wiId) {
+        const card = this.container.querySelector(`.wi[data-wi="${wiId}"]`);
+        const body = card && card.querySelector('.wi-body');
+        const title = body && body.querySelector('.wi-title');
+        if (!title) return;
+        const it = (this.app.workItems.items || []).find(x => x.id === wiId);
+        let host = body.querySelector('.wi-desc');
+        if (!host) {
+            host = document.createElement('div');
+            host.className = 'wi-desc';
+            title.insertAdjacentElement('afterend', host);
+        }
+        this.app._isRenaming = true;
+        card.draggable = false;   // arrastar dentro do textarea selecionaria o card, não o texto
+        const input = document.createElement('textarea');
+        input.className = 'wi-desc-input';
+        input.rows = 3;
+        input.value = (it && it.description) || '';
+        host.classList.add('editing');
+        host.removeAttribute('title');
+        host.textContent = '';
+        host.appendChild(input);
+        input.focus();
+        let done = false;
+        const cancel = () => { done = true; this.app._isRenaming = false; this.render(); };
+        const finish = () => {
+            if (done) return;
+            done = true;
+            this.app.setWorkItemDescription(wiId, input.value);
+        };
+        input.addEventListener('blur', finish);
+        input.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); input.blur(); }
+            else if (e.key === 'Escape') { e.preventDefault(); cancel(); }
+        });
+        for (const ev of ['click', 'dblclick']) input.addEventListener(ev, (e) => e.stopPropagation());
+    }
+
     _renderTypeSelector() {
         const footer = this.container.parentElement.querySelector('.sidebar-footer');
         if (!footer) return;
@@ -513,5 +606,5 @@ class Sidebar {
 }
 
 if (typeof module !== 'undefined' && module.exports) {
-    module.exports = { wiWaitingElapsed, wiPartitionWorkItems, Sidebar };
+    module.exports = { wiWaitingElapsed, wiPartitionWorkItems, wiTaskNumbers, wiNewlyDoneIds, Sidebar };
 }

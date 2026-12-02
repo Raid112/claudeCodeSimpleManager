@@ -110,6 +110,19 @@ class Bridge:
         get_hermes_publisher_status). None means it never started."""
         self._hermes_publisher = publisher
 
+    def set_host(self, host):
+        """terminal/hot_reload.Host, set by main.py: it owns the soft reload."""
+        self._host = host
+
+    def soft_reload(self) -> dict:
+        """The "soft" button: new Python code for the Hermes gateway, the wake publisher,
+        the task tools and this bridge, with every tab left running. The answer lists
+        what came back up and which changed files still need the full restart."""
+        host = getattr(self, "_host", None)
+        if host is None:
+            return {"ok": False, "summary": "soft reload indisponível", "errors": ["no host"]}
+        return host.soft_reload()
+
     def get_hermes_publisher_status(self) -> dict:
         """Read-only publisher state for the UI.
 
@@ -792,11 +805,14 @@ class Bridge:
     def create_work_item(self, source: str, title: str, external_key: str = None,
                          external_url: str = None, status: str = None,
                          duedate: str = None, duedate_has_time: bool = False,
-                         person: str = None) -> dict:
+                         person: str = None, description: str = None) -> dict:
         return work_items.new_item(source, title, external_key=external_key,
                                    external_url=external_url, status=status,
                                    duedate=duedate, duedate_has_time=duedate_has_time,
-                                   person=person)
+                                   person=person, description=description)
+
+    def set_work_item_description(self, wi_id: str, description: str = None) -> dict | None:
+        return work_items.set_description(wi_id, description)
 
     def rename_work_item(self, wi_id: str, title: str) -> dict:
         return work_items.rename_item(wi_id, title)

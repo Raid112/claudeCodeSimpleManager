@@ -17,6 +17,8 @@ Routes (v1, all POST, JSON):
   /v1/event  {seq, event, session_id, tool_name?, tool_use_id?, agent_id?, aborted?, error?}
              -> hook_state.write_event, the same sink the --hook-notify path feeds
   /v1/usage  {context, rateLimits, cost?, startedAt}             -> kept in memory per tab
+  /mcp       one JSON-RPC message (MCP Streamable HTTP, JSON answers only)
+             -> the Work Item tools a session calls (terminal/task_tools.py)
 """
 
 import json
@@ -27,6 +29,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 MAX_BODY = 64 * 1024
 TOKEN_HEADER = "X-CM-Tab-Token"
+MCP_PATH = "/mcp"
 
 
 class TabTokenStore:
@@ -72,9 +75,12 @@ class ModBridgeSink:
 
 
 class ModBridgeServer:
-    def __init__(self, sink: ModBridgeSink | None = None, host: str = "127.0.0.1", port: int = 0):
+    def __init__(self, sink: ModBridgeSink | None = None, host: str = "127.0.0.1", port: int = 0,
+                 mcp=None):
         self.tokens = TabTokenStore()
         self.sink = sink
+        # handle(tab_id, message) -> JSON-RPC answer or None (terminal/task_tools.TaskTools).
+        self.mcp = mcp
         self.host = host
         self.port = port
         self._server: ThreadingHTTPServer | None = None
@@ -93,19 +99,48 @@ class ModBridgeServer:
             def log_message(self, *args):
                 pass
 
-            def _reply(self, status: int, obj: dict) -> None:
+            def _reply(self, status: int, obj, allow: str | None = None) -> None:
                 data = json.dumps(obj).encode("utf-8")
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(data)))
+                if allow:
+                    self.send_header("Allow", allow)
                 self.end_headers()
                 try:
                     self.wfile.write(data)
                 except OSError:
                     pass
 
+            def _route(self) -> str:
+                return self.path.split("?", 1)[0]
+
             def do_GET(self):
+                if self._route() == MCP_PATH:
+                    # An MCP client asks for a server-to-client stream here. There is none.
+                    return self._reply(405, {"error": "method_not_allowed"}, allow="POST")
                 self._reply(404, {"error": "not_found"})
+
+            def do_DELETE(self):
+                # An MCP client ends its session with DELETE; this endpoint keeps none.
+                if self._route() == MCP_PATH:
+                    return self._reply(405, {"error": "method_not_allowed"}, allow="POST")
+                self._reply(404, {"error": "not_found"})
+
+            def _mcp(self, tab_id: str, body) -> None:
+                if bridge.mcp is None:
+                    return self._reply(404, {"error": "not_found"})
+                try:
+                    answer = bridge.mcp.handle(tab_id, body)
+                except Exception as exc:
+                    return self._reply(500, {"error": type(exc).__name__})
+                if answer is None:
+                    # A notification: accepted, nothing to answer.
+                    self.send_response(202)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                self._reply(200, answer)
 
             def do_POST(self):
                 tab_id = bridge.tokens.resolve(self.headers.get(TOKEN_HEADER))
@@ -121,13 +156,15 @@ class ModBridgeServer:
                     body = json.loads(self.rfile.read(length) or b"{}")
                 except (json.JSONDecodeError, UnicodeDecodeError):
                     return self._reply(400, {"error": "bad_json"})
+                if self._route() == MCP_PATH:
+                    return self._mcp(tab_id, body)
                 if not isinstance(body, dict):
                     return self._reply(400, {"error": "bad_json"})
                 route = {
                     "/v1/hello": "on_hello",
                     "/v1/event": "on_event",
                     "/v1/usage": "on_usage",
-                }.get(self.path.split("?", 1)[0])
+                }.get(self._route())
                 if route is None:
                     return self._reply(404, {"error": "not_found"})
                 try:

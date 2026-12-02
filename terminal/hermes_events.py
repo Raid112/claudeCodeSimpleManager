@@ -509,6 +509,16 @@ class HermesEventsPublisher:
                 decision_id = payload.get("decision_id")
                 if session_key and decision_id:
                     session_key_by_decision[decision_id] = session_key
+            elif kind == "automatic_action":
+                # send_owned_prompt (approval-free lane) is a host prompt write too.
+                if payload.get("action_type") != "send_owned_prompt":
+                    continue
+                session_key = (payload.get("result") or {}).get("session_key")
+                write_ts = _parse_iso(ev.get("ts"))
+                if not session_key or write_ts is None:
+                    continue
+                if session_key not in last_write_ts or write_ts > last_write_ts[session_key]:
+                    last_write_ts[session_key] = write_ts
             elif kind == "execution_result":
                 decision_id = payload.get("decision_id")
                 session_key = session_key_by_decision.get(decision_id)

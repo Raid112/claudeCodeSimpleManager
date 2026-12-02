@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "launcher": {
+      "type": "http",
+      "url": "${CLAUDEMANAGER_BRIDGE_URL}/mcp",
+      "headers": {
+        "X-CM-Tab-Token": "${CLAUDEMANAGER_BRIDGE_TOKEN}"
+      }
+    }
+  }
+}

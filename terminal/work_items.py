@@ -28,6 +28,7 @@ providers. Joins against the event log must therefore try both normalized fields
 """
 
 import os
+import re
 import json
 import time
 import uuid
@@ -47,7 +48,7 @@ _SORT_STEP = 1000.0
 # other's change silently disappears -- e.g. the wake poll (a timer, not a click) landing on
 # top of the item the user just completed. One process-wide RLock serializes the whole
 # read-modify-write, and is reentrant so a mutator may call another.
-_MUTEX = threading.RLock()
+_MUTEX = globals().get("_MUTEX") or threading.RLock()  # kept across a soft reload
 
 
 def _serialized(fn):
@@ -172,13 +173,72 @@ def _find(store: dict, wi_id: str) -> dict | None:
     return next((it for it in store["items"] if it["id"] == wi_id), None)
 
 
+DESCRIPTION_MAX = 4000
+
+# Short numbers the user can say out loud ("CM-4", "tarefa 4"). Not stored: derived from
+# the list the sidebar shows, so they can never disagree with it.
+REF_PREFIX = "CM"
+_REF_RE = re.compile(rf"(?:{REF_PREFIX}\s*-?\s*)?(\d{{1,6}})", re.IGNORECASE)
+
+
+def _is_open(it) -> bool:
+    return isinstance(it, dict) and not it.get("done") and not it.get("merged_into")
+
+
+def task_numbers(items: list[dict]) -> dict[str, int]:
+    """id -> short number for every OPEN item: the active ones 1..N in priority order
+    (sort_order, same as the sidebar's position), then the waiting ones continue at N+1.
+    One sequence, so a number never names two tasks. The numbers shift when a task is
+    completed, reordered, parked or woken; a done task has none."""
+    open_items = sorted((it for it in items if _is_open(it)), key=lambda it: it.get("sort_order", 0))
+    ordered = ([it for it in open_items if it.get("workflow_state") != "waiting"]
+               + [it for it in open_items if it.get("workflow_state") == "waiting"])
+    return {it["id"]: n for n, it in enumerate(ordered, start=1)}
+
+
+def ref_label(number: int) -> str:
+    return f"{REF_PREFIX}-{number}"
+
+
+def resolve_ref(items: list[dict], ref) -> dict | None:
+    """The item a caller means by `ref`: its wi_ id (done items included), or a short
+    number as "CM-4", "cm4", "4" or 4 (open items only). Anything else is None, so a Jira
+    key like "DS-4" is never read as a number."""
+    if isinstance(ref, bool) or not isinstance(ref, (str, int)):
+        return None
+    text = str(ref).strip()
+    found = next((it for it in items if isinstance(it, dict) and it.get("id") == text
+                  and not it.get("merged_into")), None)
+    if found is not None:
+        return found
+    match = _REF_RE.fullmatch(text)
+    if not match:
+        return None
+    wanted = int(match.group(1))
+    by_id = task_numbers(items)
+    return next((it for it in items if by_id.get(it.get("id")) == wanted), None)
+
+
+def clean_description(value) -> str | None:
+    """Normalize an item's free-text description: line endings folded to \n, trimmed,
+    capped at DESCRIPTION_MAX. Blank or non-text is None (no description)."""
+    if not isinstance(value, str):
+        return None
+    text = value.replace("\r\n", "\n").replace("\r", "\n").strip()
+    return text[:DESCRIPTION_MAX] or None
+
+
 @_serialized
 def new_item(source: str, title: str, external_key: str | None = None,
              external_url: str | None = None, status: str | None = None,
              duedate: str | None = None, duedate_has_time: bool = False,
-             person: str | None = None, ts: float | None = None) -> dict:
+             person: str | None = None, ts: float | None = None,
+             description: str | None = None, created_by: dict | None = None) -> dict:
     """Create a work item. For source=jira, seeds jira_last_seen so the first
-    refresh never reports a false status/duedate change."""
+    refresh never reports a false status/duedate change.
+
+    `description` is free text shown under the title. `created_by` records who made
+    the item when it was not the user's own click (a Claude tab: terminal/task_tools.py)."""
     if ts is None:
         ts = time.time()
     store = load_store()
@@ -198,6 +258,7 @@ def new_item(source: str, title: str, external_key: str | None = None,
         "external_key": external_key,
         "external_url": external_url,
         "title": title,
+        "description": clean_description(description),
         "status": status,
         "duedate": duedate,
         "duedate_has_time": duedate_has_time,
@@ -212,10 +273,30 @@ def new_item(source: str, title: str, external_key: str | None = None,
             {"status": status, "duedate": duedate, "ts": ts} if source == "jira" else None
         ),
     }
+    if created_by:
+        item["created_by"] = created_by
     store["items"].append(item)
     save_store(store)
-    log_action("create", wi=item["id"], detail={"source": source, "key": external_key})
+    detail = {"source": source, "key": external_key}
+    if created_by:
+        detail["by"] = created_by.get("kind")
+    log_action("create", wi=item["id"], detail=detail)
     return item
+
+
+@_serialized
+def new_item_once(source: str, title: str, **fields) -> tuple[dict, bool]:
+    """new_item, unless an open item of the same source already carries this title.
+
+    For a caller that may repeat itself (a model retrying a tool call): the second call
+    gets the first item back instead of a twin. Returns (item, created). The check and
+    the create share the store lock, so two racing calls still make one item."""
+    wanted = (title or "").strip().casefold()
+    for it in load_store()["items"]:
+        if (not it.get("done") and not it.get("merged_into") and it.get("source") == source
+                and (it.get("title") or "").strip().casefold() == wanted):
+            return it, False
+    return new_item(source, title, **fields), True
 
 
 @_serialized
@@ -234,6 +315,23 @@ def rename_item(wi_id: str, title: str, ts: float | None = None) -> dict | None:
     it["title"] = title
     save_store(store)
     log_action("rename", wi=wi_id, detail={"from": old, "to": title})
+    return it
+
+
+@_serialized
+def set_description(wi_id: str, description: str | None) -> dict | None:
+    """Replace a work item's description (blank clears it). Returns the updated item,
+    or None if not found."""
+    store = load_store()
+    it = _find(store, wi_id)
+    if not it:
+        return None
+    text = clean_description(description)
+    if text == it.get("description"):
+        return it
+    it["description"] = text
+    save_store(store)
+    log_action("describe", wi=wi_id, detail={"chars": len(text or "")})
     return it
 
 

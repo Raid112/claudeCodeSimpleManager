@@ -23,14 +23,14 @@ from terminal.hook_state import get_data_dir
 SCOPES = ["Chat.Read", "User.Read"]
 GRAPH = "https://graph.microsoft.com/v1.0"
 
-_me_id_cache: str | None = None
+_me_id_cache: str | None = globals().get("_me_id_cache")  # caches and lock kept across a soft reload
 
 # Short-lived cache for list_recent: the popover loads all recent chats + their last
 # messages (a few seconds of parallel fetches), so we hold the result briefly to keep
 # reopens and keystroke re-renders instant. TTL kept small so new messages surface fast.
-_recent_cache: dict = {"ts": 0.0, "key": None, "data": None}
+_recent_cache: dict = globals().get("_recent_cache") or {"ts": 0.0, "key": None, "data": None}
 _RECENT_TTL = 120.0  # seconds
-_refresh_lock = threading.Lock()
+_refresh_lock = globals().get("_refresh_lock") or threading.Lock()
 
 
 def _cache_path() -> Path:

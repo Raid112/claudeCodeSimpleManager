@@ -68,10 +68,9 @@ if "--hook-notify" in sys.argv:
 import webview
 from terminal.pty_manager import PtyManager
 from terminal.ws_server import WebSocketServer
-from terminal.agent_gateway import AgentGateway
+from terminal.hot_reload import Host
 from terminal.hooks_settings import generate_hooks_settings
 from terminal.hook_state import gc_orphans
-from terminal.hermes_runtime import read_hermes_token
 from terminal import work_items, jira_client, teams_graph, ui_log
 from api.bridge import Bridge, _load_config
 
@@ -170,54 +169,12 @@ def main():
 
     print(f"WebSocket server running on port {ws_server.actual_port}")
 
-    # The Hermes boundary is a separate, authenticated, read-only host service.  It
-    # receives live dependencies rather than importing process globals and never shares
-    # the browser WebSocket or PTY identifiers.  Missing credentials generate an
-    # unreachable in-process token so the integration remains fail-closed until an
-    # operator configures the environment; credentials are never printed.
-    agent_gateway = None
-    try:
-        gateway_port = int(os.environ.get("CLAUDEMANAGER_AGENT_GATEWAY_PORT", "8787"))
-        agent_gateway = AgentGateway(
-            pty_manager,
-            work_items,
-            jira_client,
-            teams_graph,
-            host="127.0.0.1",
-            port=gateway_port,
-            hermes_token=read_hermes_token(),
-            operator_token=os.environ.get("CLAUDEMANAGER_OPERATOR_CAPABILITY"),
-            groups=_load_config().get("groups", []),
-            auto_prompt_groups=_load_config().get("hermes_auto_prompt_groups", []),
-        )
-        agent_gateway.start()
-        print(f"Agent gateway running on port {agent_gateway.actual_port}")
-    except Exception as exc:
-        # The existing desktop app must remain usable while the agent path is disabled.
-        # Do not log the token, headers, or environment values.
-        print(f"Agent gateway unavailable; Hermes integration disabled: {exc}")
-        agent_gateway = None
-
-    # Wake-up publisher: tails the local hook-event log and POSTs normalized events
-    # (task_completed/permission_requested/process_exited) to Hermes' webhook route
-    # so a fresh Hermes turn starts without polling. Different credential than the
-    # agent gateway's Hermes token above, in the opposite direction. Missing secret
-    # disables it silently (fail-closed); any other failure must not affect the rest
-    # of the app, same defensive pattern as the agent gateway block above.
-    hermes_publisher = None
-    try:
-        from terminal.hermes_events import HermesEventsPublisher
-        from terminal import secrets_store
-        webhook_secret = secrets_store.hermes_webhook_secret()
-        if webhook_secret:
-            hermes_publisher = HermesEventsPublisher(webhook_secret)
-            hermes_publisher.start()
-            print("Hermes event publisher started")
-        else:
-            print("Hermes webhook secret not configured; event publisher disabled")
-    except Exception as exc:
-        print(f"Hermes event publisher unavailable: {exc}")
-        hermes_publisher = None
+    # Hermes gateway, wake publisher and task tools: terminal/services.py, held by
+    # terminal/hot_reload.Host so the "soft" button can rebuild them on new code
+    # without touching the tabs. Each one fails closed on its own: the desktop app
+    # stays usable with the agent path off. Tokens are never printed.
+    host = Host(pty_manager, mod_bridge, lambda: sys.modules["api.bridge"]._load_config())
+    host.start_services()
 
     # Create bridge (JS API)
     bridge = Bridge(pty_manager, ws_server)
@@ -225,7 +182,9 @@ def main():
     # secret or a missing route cannot be fixed by retrying). That is only an
     # improvement over silent retries if the operator can see it, so hand the
     # instance to the bridge for read-only status exposure.
-    bridge.set_hermes_publisher(hermes_publisher)
+    bridge.set_hermes_publisher(host.publisher)
+    bridge.set_host(host)
+    host.bridge = bridge
 
     # Create pywebview window
     web_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
@@ -247,16 +206,7 @@ def main():
             bridge.save_sessions_from_backend()
         except Exception:
             pass
-        if agent_gateway is not None:
-            try:
-                agent_gateway.stop()
-            except Exception:
-                pass
-        if hermes_publisher is not None:
-            try:
-                hermes_publisher.stop()
-            except Exception:
-                pass
+        host.stop_services()
         try:
             ws_server.stop()
         except Exception:

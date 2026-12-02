@@ -644,7 +644,9 @@ def test_gateway_prompt_route_is_host_owned_and_performs_no_write():
         body = {"decision_id": proposal["decision_id"], "proposal_hash": proposal["proposal_hash"],
                 "request_id": "prompt-old-route", "text": "will not be sent this way"}
         status, result = request(gateway, "POST", "/v1/sessions/session-1/prompt", HERMES, body)
-        assert status == 403 and result["error"] == "prompt_dispatch_is_host_owned"
+        # The path is now the approval-free send_owned_prompt lane: an approved-
+        # proposal body does not fit its contract, so it is refused with no write.
+        assert status == 400 and result["error"] == "owned_prompt_contract", (status, result)
         assert session.writes == []
     finally:
         gateway.stop()

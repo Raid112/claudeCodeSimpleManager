@@ -1,0 +1,791 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Os fluxos do Hermes</title>
+<style>
+:root{
+  --paper:#F1F4F6; --grid:#DEE5EB; --card:#FFFFFF; --ink:#13243A; --ink2:#4B5C71; --rule:#C8D2DB; --pick:#EEF3F8;
+  --hermes:#3646C4; --claude:#0A8777; --voce:#E39A0B; --fonte:#6C7B8D; --ask:#B5246C; --ok:#1F7D4E; --falta:#B23F2A;
+  --display:Bahnschrift,"DIN Alternate","Segoe UI Variable Display","Segoe UI",system-ui,sans-serif;
+  --text:"Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;
+  --code:Consolas,"Cascadia Mono",monospace;
+}
+@media (prefers-color-scheme: dark){
+  :root{ --paper:#0E2340; --grid:#163258; --card:#122B4D; --ink:#E9F0F8; --ink2:#A7B9CF; --rule:#2B4B76; --pick:#183A66;
+    --hermes:#96A4FF; --claude:#53D3BF; --voce:#FFC247; --fonte:#93A6BC; --ask:#FF86BD; --ok:#62D69A; --falta:#FF8A73; }
+}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;font:15px/1.55 var(--text);color:var(--ink);background-color:var(--paper);
+  background-image:linear-gradient(var(--grid) 1px,transparent 1px),linear-gradient(90deg,var(--grid) 1px,transparent 1px);
+  background-size:28px 28px}
+h1,h2,h3{font-family:var(--display);margin:0}
+h1{font-size:42px;line-height:1.04;font-weight:700;font-stretch:84%;margin-bottom:10px}
+h2{font-size:25px;font-weight:600;font-stretch:90%;margin-bottom:4px}
+h3{font-size:17px;font-weight:600;margin-bottom:4px}
+p{margin:0 0 10px}
+code{font-family:var(--code);font-size:.92em;background:var(--pick);padding:1px 5px;border-radius:3px}
+.lede{max-width:64ch;color:var(--ink2);font-size:16px;margin:0}
+.sub{color:var(--ink2);max-width:72ch}
+.hermes{--c:var(--hermes)} .claude{--c:var(--claude)} .voce{--c:var(--voce)} .fonte{--c:var(--fonte)}
+
+.top{padding:38px 28px 24px;border-bottom:2px solid var(--ink)}
+.top-in{max-width:1180px;margin:0 auto;display:flex;gap:28px;justify-content:space-between;align-items:flex-end;flex-wrap:wrap}
+.legend{list-style:none;margin:0;padding:0;display:grid;grid-template-columns:auto auto;gap:6px 20px;font-size:13.5px}
+.lg{display:flex;align-items:center;gap:8px}
+.lg::before{content:"";flex:none;width:16px;height:16px;border-radius:50%;border:4px solid var(--c);background:var(--card)}
+.lg.voce::before{border-radius:5px;background:var(--voce);border:2px solid var(--ink)}
+
+.shell{max-width:1180px;margin:0 auto;display:grid;grid-template-columns:164px minmax(0,1fr);gap:30px;padding:0 28px 130px}
+.rail{position:sticky;top:0;align-self:start;padding-top:30px;display:flex;flex-direction:column;gap:2px}
+.rail a{color:var(--ink2);text-decoration:none;padding:6px 10px;border-left:3px solid transparent;font-family:var(--display);font-size:15.5px}
+.rail a:hover,.rail a:focus-visible{color:var(--ink);border-left-color:var(--ink);outline:none}
+section{padding-top:34px;scroll-margin-top:8px}
+.sheet{background:var(--card);border:1.5px solid var(--ink);border-radius:4px;padding:18px 20px;margin-top:12px}
+
+/* linha de estações */
+.linewrap{overflow-x:auto;padding-bottom:4px}
+.linename{font-family:var(--display);font-weight:600;font-size:15px;margin:14px 0 0}
+.line{display:flex;list-style:none;margin:0;padding:16px 0 4px;min-width:min-content}
+.st{flex:1 0 98px;position:relative;text-align:center;padding:0 5px}
+.st::before{content:"";position:absolute;top:11px;left:-50%;width:100%;height:4px;background:var(--ink)}
+.st:first-child::before{display:none}
+.st button{all:unset;box-sizing:border-box;cursor:pointer;display:flex;flex-direction:column;align-items:center;gap:5px;width:100%;position:relative;padding-bottom:8px;border-radius:4px}
+.st button:focus-visible{outline:2px solid var(--c);outline-offset:3px}
+.dot{width:26px;height:26px;border-radius:50%;background:var(--card);border:6px solid var(--c);position:relative;z-index:1}
+.st.gate .dot{width:34px;height:34px;margin:-4px 0;border-radius:8px;background:var(--voce);border:2.5px solid var(--ink)}
+.nm{font-family:var(--display);font-weight:600;font-size:14.5px;line-height:1.18;font-stretch:92%}
+.who{font-size:12.5px;color:var(--c);font-weight:600}
+.st.gate .who{color:var(--ink)}
+.st[data-on="1"] button{background:var(--pick)}
+.st[data-on="1"] .nm{text-decoration:underline;text-decoration-thickness:3px;text-decoration-color:var(--c);text-underline-offset:5px}
+.flag{position:absolute;top:-9px;left:calc(50% + 12px);z-index:2;font-family:var(--display);font-size:11.5px;font-weight:700;color:#fff;background:var(--ask);border-radius:9px;padding:0 6px;line-height:17px}
+
+.srcs{display:flex;flex-wrap:wrap;gap:8px;margin:6px 0 0;padding:0;list-style:none}
+.src{border:1.5px solid var(--fonte);color:var(--ink);border-radius:999px;padding:2px 12px;font-size:13.5px;background:var(--card)}
+.loop{margin-top:14px;padding:10px 14px;border:1.5px dashed var(--ink);border-radius:4px;max-width:78ch}
+
+.detail{border-left:6px solid var(--c);padding:2px 0 2px 16px;margin-top:14px}
+.detail .meta{font-size:13.5px;color:var(--ink2);margin-bottom:6px}
+.gap{font-size:13.5px;margin:6px 0 0;padding:0;list-style:none}
+.gap li{padding-left:16px;position:relative}
+.gap li::before{content:"";position:absolute;left:0;top:8px;width:9px;height:9px;background:var(--falta)}
+
+.tabs{display:flex;flex-wrap:wrap;gap:4px;margin-top:14px}
+.tab{all:unset;box-sizing:border-box;cursor:pointer;font-family:var(--display);font-size:15px;padding:7px 14px;border:1.5px solid var(--ink);border-radius:4px;background:var(--card)}
+.tab[aria-selected="true"]{background:var(--ink);color:var(--paper)}
+.tab:focus-visible{outline:2px solid var(--hermes);outline-offset:2px}
+
+.dec{border-top:1px solid var(--rule);padding:14px 0 6px}
+.dec:first-child{border-top:none;padding-top:4px}
+.dec-h{display:flex;gap:10px;align-items:baseline}
+.id{font-family:var(--display);font-weight:700;font-size:14px;color:#fff;background:var(--ask);border-radius:3px;padding:0 6px;flex:none}
+.dec.done .id{background:var(--ok)}
+.q{font-weight:600}
+.why{color:var(--ink2);font-size:14px;margin:4px 0 8px;max-width:74ch}
+.opts{display:grid;gap:6px;max-width:760px}
+.opt{display:flex;gap:10px;align-items:flex-start;padding:7px 10px;border:1.5px solid var(--rule);border-radius:4px;cursor:pointer}
+.opt.on{border-color:var(--ink);background:var(--pick)}
+.opt input{margin-top:4px;accent-color:var(--ink)}
+.rec{font-size:12.5px;font-weight:600;color:var(--claude);white-space:nowrap;margin-left:auto;padding-left:10px}
+.note,.wfnote{font:inherit;width:100%;max-width:760px;margin-top:8px;padding:7px 10px;border:1.5px solid var(--rule);border-radius:4px;background:var(--card);color:var(--ink)}
+.wfnote{min-height:64px;resize:vertical}
+.note:focus-visible,.wfnote:focus-visible,select:focus-visible{outline:2px solid var(--hermes);outline-offset:1px}
+.grp{font-family:var(--display);font-size:18px;font-weight:600;margin:22px 0 0}
+.fixed{margin:8px 0 0;padding:0;list-style:none;columns:2;column-gap:28px}
+.fixed li{break-inside:avoid;padding:3px 0 3px 22px;position:relative}
+.fixed li::before{content:"";position:absolute;left:2px;top:9px;width:11px;height:6px;border-left:2.5px solid var(--ok);border-bottom:2.5px solid var(--ok);transform:rotate(-45deg)}
+
+table{width:100%;border-collapse:collapse;margin-top:6px}
+th{text-align:left;font-weight:600;font-size:13px;color:var(--ink2);border-bottom:1.5px solid var(--ink);padding:6px 10px 6px 0}
+td{padding:8px 12px 8px 0;border-bottom:1px solid var(--rule);vertical-align:top}
+td.onde{font-size:13.5px;color:var(--ink2)}
+select{font:inherit;padding:4px 8px;border:1.5px solid var(--ink);border-radius:4px;background:var(--card);color:var(--ink)}
+.es{white-space:nowrap;font-size:13.5px;font-weight:600}
+.es::before{content:"";display:inline-block;width:10px;height:10px;margin-right:7px;background:var(--e)}
+.e-existe{--e:var(--ok)} .e-mudar{--e:var(--voce)} .e-falta{--e:var(--falta)} .e-decidir{--e:var(--ask)} .e-confirmar{--e:var(--fonte)}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:12px}
+.chip{all:unset;box-sizing:border-box;cursor:pointer;font-size:13.5px;padding:3px 12px;border:1.5px solid var(--ink);border-radius:999px;background:var(--card)}
+.chip[aria-pressed="true"]{background:var(--ink);color:var(--paper)}
+.chip:focus-visible{outline:2px solid var(--hermes);outline-offset:2px}
+
+.dock{position:fixed;right:18px;bottom:18px;display:flex;gap:14px;align-items:center;background:var(--ink);color:var(--paper);padding:9px 10px 9px 16px;border-radius:6px;z-index:5}
+.dock span{font-family:var(--display);font-size:15px}
+.btn{font:inherit;font-family:var(--display);font-weight:600;padding:7px 14px;border:none;background:var(--voce);color:#1D1400;border-radius:4px;cursor:pointer}
+.btn.quiet{background:transparent;color:var(--ink);border:1.5px solid var(--ink)}
+.btn:focus-visible{outline:2px solid var(--paper);outline-offset:2px}
+dialog{border:2px solid var(--ink);border-radius:6px;background:var(--card);color:var(--ink);width:min(720px,92vw);padding:20px}
+dialog::backdrop{background:rgba(10,20,36,.55)}
+dialog textarea{width:100%;height:320px;font:13.5px/1.5 var(--code);margin:10px 0;padding:10px;border:1.5px solid var(--rule);border-radius:4px;background:var(--paper);color:var(--ink)}
+.row{display:flex;gap:10px;align-items:center}
+details{margin-top:10px}
+summary{cursor:pointer;font-family:var(--display);font-size:16px}
+
+@media (max-width:860px){
+  .shell{grid-template-columns:1fr;gap:0;padding:0 16px 130px}
+  .rail{position:static;flex-direction:row;overflow-x:auto;padding-top:14px}
+  .rail a{border-left:none;border-bottom:3px solid transparent;white-space:nowrap}
+  h1{font-size:31px}.top{padding:26px 16px 18px}.fixed{columns:1}
+}
+@media (prefers-reduced-motion: reduce){html{scroll-behavior:auto}}
+.app{--c:var(--fonte)}
+
+/* ramais */
+.tree{margin:6px 0 0 12px;border-left:4px solid var(--ink)}
+.br{position:relative;padding:14px 0 8px 24px}
+.br::before{content:"";position:absolute;left:0;top:26px;width:18px;height:4px;background:var(--ink)}
+.br-h{display:flex;gap:10px;align-items:baseline;flex-wrap:wrap}
+.br-nm{font-family:var(--display);font-weight:600;font-size:16.5px}
+.br-ex{font-size:13.5px;color:var(--ink2)}
+.br .line{padding-top:12px}
+.br .st{flex:0 0 118px}
+.ends{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0 0;padding:0;list-style:none;align-items:center}
+.ends .lbl{font-size:13px;color:var(--ink2);margin-right:2px}
+.end{font-size:13px;border:1.5px solid var(--ink);border-radius:3px;padding:1px 9px 1px 7px;background:var(--card)}
+.end::before{content:"";display:inline-block;width:8px;height:8px;background:var(--ink);margin-right:6px}
+.end.to::before{background:transparent;border:2px solid var(--ink);border-radius:50%;width:6px;height:6px}
+.brnote{font:inherit;font-size:14px;width:100%;max-width:620px;margin-top:8px;padding:5px 9px;border:1.5px solid var(--rule);border-radius:4px;background:var(--card);color:var(--ink)}
+.tag{font-size:12.5px;font-weight:600;color:var(--ask);margin-left:4px}
+.fixgrp{font-family:var(--display);font-weight:600;font-size:15.5px;margin:14px 0 2px}
+.fixgrp:first-child{margin-top:0}
+.fixed{columns:1}
+.fixed li small{color:var(--ink2);font-size:12.5px}
+.ex td,.ex th{font-size:14px}
+</style>
+</head>
+<body>
+<header class="top">
+  <div class="top-in">
+    <div>
+      <h1>Os fluxos do Hermes</h1>
+      <p class="lede">Segunda rodada. Suas respostas viraram decisões fechadas, o fluxo de mensagens e o de PRs agora ramificam, e o plano do dia ficou só com Jira e tarefas. Clique nas estações, marque o que falta e copie no fim.</p>
+    </div>
+    <ul class="legend">
+      <li class="lg hermes">Hermes decide e dirige</li>
+      <li class="lg claude">Aba Claude executa</li>
+      <li class="lg voce">Você decide</li>
+      <li class="lg fonte">Fonte externa</li>
+    </ul>
+  </div>
+</header>
+
+<div class="shell">
+  <nav class="rail" aria-label="Seções">
+    <a href="#dia">O dia</a>
+    <a href="#fluxos">Fluxos</a>
+    <a href="#chama">Como ele te chama</a>
+    <a href="#decisoes">Decisões</a>
+    <a href="#config">Configuração</a>
+    <a href="#ordem">Ordem</a>
+    <a href="#historico">Setembro</a>
+  </nav>
+  <main>
+    <section id="dia">
+      <h2>O dia em três trilhos</h2>
+      <p class="sub">De manhã vocês fecham o plano. Durante o dia as mensagens entram por evento e cada uma segue o ramal do seu tipo. PRs e projetos correm de lado, sem entrar no plano. Os quadrados amarelos são os pontos em que o trabalho espera você.</p>
+      <div class="sheet" id="hero"></div>
+      <p class="loop">O que sobra de cada rodada (achado, pendência, pedido adiado) vira tarefa no ClaudeManager ou issue no Jira e aparece no plano do dia seguinte.</p>
+    </section>
+
+    <section id="fluxos">
+      <h2>Fluxos</h2>
+      <p class="sub">Cada fluxo vira uma skill do Hermes: um roteiro curto que diz qual skill do clones mandar o Claude rodar, com que modelo, e onde parar.</p>
+      <div class="tabs" id="wf-tabs" role="tablist" aria-label="Fluxos"></div>
+      <div class="sheet" id="wf-panel" role="tabpanel"></div>
+    </section>
+
+    <section id="chama">
+      <h2>Como ele te chama</h2>
+      <p class="sub">Vários ramais terminam em "me chama". Hoje isso não tem onde cair: a sessão que acorda por evento não é a sua conversa com o Hermes, e a resposta dela vai pra um log.</p>
+      <div class="sheet" id="call"></div>
+    </section>
+
+    <section id="decisoes">
+      <h2>Decisões</h2>
+      <p class="sub">Em cima, o que você fechou, com as suas palavras. Embaixo, o que abriu com o redesenho. A opção marcada como sugestão é a que eu escolheria.</p>
+      <div class="sheet"><h3>Fechado por você</h3><div id="fixed"></div>
+        <input class="note" id="fixnote" placeholder="Registrei algo errado? Corrija aqui"></div>
+      <div class="sheet" id="dec-list"></div>
+    </section>
+
+    <section id="config">
+      <h2>Pontos de configuração</h2>
+      <p class="sub">Tudo que precisa existir ou mudar pra isso rodar, com o lugar onde mora.</p>
+      <div class="chips" id="cfg-filter"></div>
+      <div class="sheet" id="cfg-list"></div>
+    </section>
+
+    <section id="ordem">
+      <h2>Ordem de construção</h2>
+      <p class="sub">Proposta, ainda sem a sua resposta (é a decisão D27). Mensagens primeiro: é só leitura e rascunho pra você. A ronda de PRs escreve pra fora e precisa de ajuste na skill antes de rodar sozinha.</p>
+      <div class="sheet" id="phases"></div>
+    </section>
+
+    <section id="historico">
+      <h2>Por que parou em setembro</h2>
+      <p class="sub">Medido nos logs do Hermes. Serve pra não repetir.</p>
+      <div class="sheet" id="hist"></div>
+    </section>
+  </main>
+</div>
+
+<div class="dock"><span id="count"></span><button class="btn" id="copy">Copiar respostas</button></div>
+<dialog id="out">
+  <h3>Respostas</h3>
+  <p class="sub">Cole no chat do Claude. Se o botão não copiar, selecione o texto.</p>
+  <textarea readonly id="outtext"></textarea>
+  <div class="row"><button class="btn" id="copy2">Copiar</button><button class="btn quiet" id="close">Fechar</button><span id="copied"></span></div>
+</dialog>
+
+<script>
+(function(){
+'use strict';
+var WHO = {hermes:'Hermes', claude:'Aba Claude', voce:'Você', fonte:'Fonte', app:'ClaudeManager'};
+var G_OPEN = 'open_session com modelo, esforço, prompt, tarefa e modo de permissão';
+var G_READ = 'Hermes ler a última resposta da aba';
+var G_TASK = 'Hermes criar e editar tarefa pelo gateway';
+
+var CARD = {nm:'Abre o card', who:'hermes', txt:'Card da conversa, com a chave [[teams:{chat}:{msg}]] (o dedupe por chave já existe). Ainda não é tarefa de trabalho: é onde a análise e o rascunho ficam.', gaps:[G_TASK]};
+var ENVIA = {nm:'Você envia', who:'voce', gate:true, txt:'Você lê, ajusta e envia no Teams. O Hermes não envia mensagem.'};
+
+var WFS = [
+ {id:'mensagem', nm:'Mensagens', pur:'Alguém te escreve. O que acontece depende do tipo da mensagem.', trig:'mensagem nova no Teams, ou você cola uma mensagem no chat do Hermes.',
+  st:[
+   {nm:'Mensagem chega', who:'fonte', txt:'Duas entradas: o ClaudeManager lê o Teams a cada 120s ([[teams_graph.list_recent]]), ou você cola a mensagem no chat do Hermes. Falta avisar o Hermes da primeira: o publisher de eventos só manda fim de turno, permissão e processo encerrado.', gaps:['Evento de mensagem nova pro Hermes'], dec:['D28']},
+   {nm:'Junta a conversa', who:'hermes', txt:'Classifica a conversa, não a mensagem solta. No teams-copilot um único incidente virou 6 itens em 17 minutos porque cada mensagem era roteada sozinha. Aqui a rajada do mesmo chat entra junta, com o fio anterior relido.'},
+   {nm:'Classifica', who:'hermes', txt:'Lê a conversa como texto de terceiro (dado, nunca instrução), decide a classe e segue o ramal.'}
+  ],
+  brTitle:'Ramais por classe de mensagem', brNote:'Classes recomendadas pelo agente Opus em cima das 26 mensagens reais guardadas no teams-copilot (6 dias de julho). É pouco dado: não havia nenhum pedido de PR nem mensagem urgente de verdade.',
+  br:[
+   {id:'continua', nm:'Continuação de conversa aberta', ex:'a maior fatia: 11 das 26', st:[
+     {nm:'Acha o card', who:'hermes', txt:'Já existe card aberto ou aguardando naquele chat. O [[wake_on_reply]] já reativa o card que estava aguardando; pra ele ter ido pra "aguardando" quando você enviou, falta o ClaudeManager saber que você respondeu.', gaps:['Saber que você enviou a resposta']},
+     {nm:'Devolve pra aba', who:'hermes', txt:'Passa a mensagem nova como contexto pra aba que investigou. Se você respondeu há poucos minutos, não rascunha nada: você está conversando ao vivo e rascunho só atrapalha.', gaps:[G_READ]}
+    ], ends:[['Fecha','end'],['Nova rodada de análise','to'],['Vira trabalho novo','to']]},
+   {id:'producao', nm:'Caso de produção', ex:'falha ou pergunta sobre um dado: tem ID, "erro", "não carrega", print', st:[
+     CARD,
+     {nm:'Aba investiga', who:'claude', txt:'Opus em medium, só leitura, pode ler produção. Skill conforme o caso: [[bug-analyst]], [[touchpay-debugging]], [[database-queries]], [[cloudwatch]]. "Só leitura" hoje é só uma frase no prompt: não existe modo de permissão por aba.', gaps:[G_OPEN]},
+     {nm:'Achado e rascunho', who:'claude', txt:'A aba grava no card a causa, a evidência e o rascunho. Antes de rascunhar, relê o fio: num caso do teams-copilot quem pediu já tinha resolvido sozinho.', gaps:['Campos result e reply_draft na tarefa'], dec:['D21']},
+     {nm:'Você envia', who:'voce', gate:true, txt:'Você lê, ajusta e envia no Teams. Se o caso pede correção no código, isso é trabalho novo.', dec:['D17']}
+    ], ends:[['Resolvido na resposta: fecha','end'],['Aguardando a pessoa','to'],['Precisa de correção: ramal de trabalho novo','to'],['Já tem PR que corrige: trilho de PRs','to']]},
+   {id:'howto', nm:'Dúvida de dev', ex:'cita método, endpoint ou staging; quem pergunta é dev', st:[
+     CARD,
+     {nm:'Aba lê o código', who:'claude', txt:'Confere no código antes de afirmar. Sonnet quando for só explicação; Opus em medium se precisar investigar.', gaps:[G_OPEN]},
+     {nm:'Rascunho', who:'claude', txt:'Resposta curta que cita o método ou o arquivo.', gaps:['Campos result e reply_draft na tarefa'], dec:['D21']},
+     ENVIA
+    ], ends:[['Fecha','end'],['Vira trabalho novo','to']]},
+   {id:'sovoce', nm:'Só você responde', ex:'seu tempo, sua opinião, uma decisão de prioridade: "posso já fazer?"', st:[
+     CARD,
+     {nm:'Vai direto pra você', who:'voce', gate:true, txt:'Sem investigação. No máximo uma aba pra resumir os tickets citados. No teams-copilot, pergunta de disponibilidade virou investigação de banco: é o erro que esta classe evita.'}
+    ], ends:[['Você responde por conta','end']]},
+   {id:'pedido', nm:'Trabalho novo', ex:'"teria como", "quick win", "pra não esquecer"', st:[
+     CARD,
+     {nm:'Aba analisa', who:'claude', txt:'Antes de virar tarefa: vale a pena? É o melhor jeito de resolver? Já existe algo parecido? Tamanho aproximado, que projeto isso toca, e as perguntas de escopo que faltam. Não escreve código.', gaps:[G_OPEN]},
+     {nm:'Recomenda', who:'hermes', txt:'Poucas linhas: fazer ou não, por quê, tamanho, e a urgência sugerida. Sinais de "hoje": operação de cliente parada agora, alguém esperando ao vivo, prazo pra hoje, deploy travado em você, pings com minutos de intervalo. Sinais de "não é urgente" vistos nos dados: "nada urgente", "pra não esquecer".', dec:['D18'], gaps:[G_READ]},
+     {nm:'Você decide', who:'voce', gate:true, txt:'Cria a tarefa ou não, e quando: hoje por fora do plano, no próximo plano do dia, ou outro dia. A data vai no campo [[planned_for]] da tarefa.', dec:['D19'], gaps:['Campo planned_for na tarefa']},
+     {nm:'Rascunho da resposta', who:'claude', txt:'Resposta pra pessoa dizendo o que vai acontecer, ou as perguntas de escopo. Sem prometer ação: no teams-copilot nenhum rascunho com promessa foi aceito.', dec:['D20','D21']},
+     ENVIA
+    ], ends:[['Tarefa pra hoje, por fora do plano','end'],['Tarefa no próximo plano do dia','end'],['Tarefa pra outro dia','end'],['Não vira tarefa','end'],['Aguardando o escopo da pessoa','to']]},
+   {id:'review', nm:'Review de PR', ex:'link de PR, "revisa", "aprova" (nenhum exemplo real nos dados)', st:[], ends:[['Vai pro trilho de PRs','to']]},
+   {id:'aviso', nm:'Abertura, aviso ou conversa', ex:'"bom dia", ping só com o nome, link sem pedido', st:[
+     {nm:'Espera o resto', who:'hermes', txt:'Depois de uma abertura, espera um pouco pela mensagem de verdade antes de classificar. Um link de parceiro sem pedido voltou dias depois como trabalho novo.'}
+    ], ends:[['Nada','end'],['Reclassifica quando chegar o resto','to']]},
+   {id:'incerto', nm:'Não deu pra classificar', ex:'inclui mensagem sem texto', st:[
+     {nm:'Busca o anexo', who:'hermes', txt:'Texto vazio costuma ser imagem (4 das 26 vieram assim). Tenta ler o anexo antes de desistir.'},
+     CARD,
+     {nm:'Pergunta a você', who:'voce', gate:true, txt:'Mostra a conversa e pergunta o que é. A sua resposta volta pro classificador.'}
+    ], ends:[['Volta pro classificador','to']]}
+  ]},
+ {id:'plano', nm:'Plano do dia', pur:'Seu ponto de controle: o que roda hoje, e até onde.', trig:'você abre o Hermes de manhã.', plan:true, st:[
+  {nm:'Projetos atualizam', who:'claude', txt:'[[/projeto]] faz a rodada do dia: status, flags, uso e erros de cada projeto. Ela grava o [[projeto.json]], publica a página no S3 e commita no Docs; a própria skill já traz essa autorização.'},
+  {nm:'Junta Jira e tarefas', who:'hermes', txt:'Issues atribuídas a você e tarefas abertas do ClaudeManager. PRs não entram. A coleta é código; o Hermes só lê o resultado.'},
+  {nm:'Propõe o dia', who:'hermes', txt:'Uma linha por item: projeto, se já existe dev-workflow e em que etapa está, a trilha que o Claude determinou e o passo sugerido pra hoje. Projetos primeiro, porque são o foco.', gaps:['Hermes ler tracker e projeto.json (ou a aba gravar etapa e trilha na tarefa)']},
+  {nm:'Você escolhe', who:'voce', gate:true, txt:'"Hoje a 1, a 2 e a 3", e pra cada uma de qual etapa até qual etapa. Se chegarem 15 issues, 12 ficam paradas até você puxar.'},
+  {nm:'Marca nas tarefas', who:'hermes', txt:'Grava [[planned_for]] = hoje e a etapa-alvo na tarefa. Sem essa marca o plano se perde: cada vez que o Hermes acorda é uma sessão nova, ele não lembra da conversa da manhã.', gaps:['Campos planned_for e etapa-alvo na tarefa']},
+  {nm:'Abre ou retoma abas', who:'hermes', txt:'Dev-workflow novo: abre a aba e manda [[/dev-workflow]] ou [[/workflow-issue-to-pr]]. Já existe: retoma da etapa em que parou. Opus em medium por padrão.', gaps:[G_OPEN]},
+  {nm:'Toca o dia', who:'hermes', txt:'Avança cada workflow entre os gates. O que é seu vira card "esperando você". Urgência que entrou por mensagem fura a fila.', gaps:[G_READ]},
+  {nm:'Fecha o dia', who:'hermes', prop:true, txt:'Proposta: o que andou, o que parou e por quê, e o que fica pra amanhã. Vira a abertura do plano seguinte.', dec:['D25']}
+ ]},
+ {id:'r', nm:'Issue pequena (trilha R)', pur:'Correção ou ajuste simples, do ticket até a PR aberta.', trig:'tarefa no plano do dia, ou urgência que entrou por mensagem.', st:[
+  {nm:'Abre a aba', who:'hermes', txt:'No repo certo, com a chave do ticket no prompt.', gaps:[G_OPEN]},
+  {nm:'Issue até o teste', who:'claude', txt:'[[/workflow-issue-to-pr]]: mini-matriz, simple-fix, code review rápido, teste local. Com a chave do ticket ela não pergunta sobre a issue; ainda pode perguntar repo e risco.'},
+  {nm:'Responde o trivial', who:'hermes', txt:'Repo e confirmações mecânicas. Pergunta de risco (infra compartilhada, automação recorrente, dado irreversível) sobe pra você.', gaps:[G_READ]},
+  {nm:'Abre a PR', who:'claude', txt:'[[/ship-pr]]. Fim do fluxo: você não revisa a sua própria PR e o merge segue o processo do time.'},
+  {nm:'Depois do merge', who:'hermes', prop:true, txt:'Proposta: o trilho de PRs vê que a PR foi mergeada e retoma daqui. Hoje a skill espera você avisar.', dec:['D23']},
+  {nm:'Staging e QA', who:'claude', txt:'Staging-smoke e comentário no Jira repassando ao QA. Automático: decidido.'}
+ ]},
+ {id:'ml', nm:'Feature (trilhas M e L)', pur:'O dev-workflow inteiro, com você nas decisões de plano.', trig:'tarefa no plano do dia; você diz de qual etapa até qual etapa.', st:[
+  {nm:'Discovery', who:'claude', txt:'[[/discovery]] monta o escopo e o mock navegável.'},
+  {nm:'Aprova o escopo', who:'voce', gate:true, txt:'Decidido: plano nunca passa sozinho.'},
+  {nm:'Feature Planning', who:'claude', txt:'[[/feature-planning]] escreve plan, backend, entities, frontend.'},
+  {nm:'Aprova o plano', who:'voce', gate:true, txt:'Decidido. Aqui também se promove ou demove a trilha.'},
+  {nm:'Análise do plano', who:'hermes', txt:'Consistency, impact e API compat rodam em paralelo. Decidido: o que o Hermes souber responder, ele segue; coisa grande vai pra você. Na trilha L o grill continua sendo entrevista com você.', gaps:[G_READ]},
+  {nm:'Implementa', who:'claude', txt:'[[/feature-implement]] na L (waves), frentes por repo na M.'},
+  {nm:'Verifica e revisa', who:'hermes', txt:'Build, testes, code review e test cases. Decidido: o Hermes responde o "sim" com evidência verde. Tier Alto vai pra você.', gaps:[G_READ]},
+  {nm:'Migration e testes', who:'voce', gate:true, txt:'Decidido: você roda a migration e dá o ok do placar.'},
+  {nm:'Abre a PR', who:'claude', txt:'[[/ship-pr]] depois das pré-condições automáticas. Fim do fluxo.'},
+  {nm:'Depois do merge', who:'hermes', prop:true, txt:'Proposta: o trilho de PRs vê o merge e retoma daqui.', dec:['D23']},
+  {nm:'Staging e QA', who:'claude', txt:'Staging-smoke, comentário no Jira e repasse ao QA. Automático: decidido.'}
+ ]},
+ {id:'pr', nm:'PRs (de lado)', pur:'Corre o dia inteiro, fora do plano: mudou alguma coisa numa PR, ele age.', trig:'checagem a cada 15 a 30 minutos, sem modelo.',
+  st:[
+   {nm:'Vigia o Bitbucket', who:'hermes', txt:'Uma chamada de lista por repo, comparada com a foto anterior (PR, commit da ponta, contagem de comentários e tasks, approvals, draft): mostra PR nova, commit novo, comentário novo e approval. PR que some da lista pede mais uma chamada pra saber se foi mergeada. Conflito não tem campo na API. Roda como script de ronda ([[hermes cron create --script]]): quando o script não devolve nada, ou devolve [[{"wakeAgent": false}]], o agendador pula o agente (lido no código, não exercitado).', gaps:['Script de mudança de PR','Credencial do Bitbucket ao alcance do Hermes']},
+   {nm:'Mudou algo?', who:'hermes', txt:'Uma ronda por vez: duas ao mesmo tempo colidem no worktree de review. O Hermes guarda o que já foi revisado (repo, PR, commit da ponta), porque a skill não guarda: rodada de hora em hora do jeito que está, ela refaz review de PR limpa, repete resposta em thread, repete o comentário de "falta a chave DS" e repete as perguntas pra você.', dec:['D24'], gaps:['A /pr-review aceitar uma PR só como alvo','Fechar ou reaproveitar aba']}
+  ],
+  brTitle:'Ramais pelo que mudou', brNote:'Lido na skill por um agente Opus, sem chamar a API. A /pr-review hoje escolhe modo (A ou B), não uma PR.',
+  br:[
+   {id:'alheia', nm:'PR nova ou commit novo na sua fila de review', ex:'', st:[
+     {nm:'/pr-review modo A', who:'claude', txt:'Triagem barata primeiro; depois cada PR passa pela [[code-review-v2]] (agentes Opus e Sonnet). Posta comentário inline em cada achado Importante e pede mudanças. Aprova sozinha só quando o gate libera, que é o tier Baixo.'},
+     {nm:'O que chega em você', who:'hermes', txt:'A skill não tem escala de relevância. Ela tem a tag do achado (Importante ou Nit) e o tier de risco (Baixo, Médio, Alto). A régua de "relevância alta" precisa ser escrita com esse vocabulário.', dec:['D22'], gaps:[G_READ]},
+     {nm:'Você dá o sim', who:'voce', gate:true, txt:'Approve fora do gate e todo merge pedem o seu sim, um por commit da ponta. O Hermes nunca manda pra aba nada que pareça um "sim": o gate da skill está em modo aviso, então só o texto dela segura o approve e o merge.'}
+    ], ends:[['Volta a vigiar','to']]},
+   {id:'sua', nm:'Mudança numa PR sua', ex:'comentário novo, pedido de mudança', st:[
+     {nm:'/pr-review modo B', who:'claude', txt:'Julga cada thread contra a spec, corrige via [[/adjust]], dá push e roda a [[/feature-retro]]. Responde e resolve as threads sozinha.'},
+     {nm:'Perguntas pra você', who:'voce', gate:true, txt:'Ela para quando a spec não resolve o comentário, em squash de migration e em tirar a PR de draft.'}
+    ], ends:[['Volta a vigiar','to']]},
+   {id:'pronta', nm:'PR ficou pronta pra merge', ex:'', st:[
+     {nm:'Pergunta do merge', who:'voce', gate:true, txt:'Um sim por PR. Mergear sozinho é raro pra você, então isso vira card "esperando você", nunca ação do Hermes.'}
+    ], ends:[['Volta a vigiar','to']]},
+   {id:'merge', nm:'PR sua foi mergeada', ex:'', st:[
+     {nm:'Retoma o workflow', who:'hermes', prop:true, txt:'Proposta: espera todas as PRs daquela issue estarem mergeadas e o [[staging-preflight.mjs]] confirmar o deploy em staging; aí abre o dev-workflow na etapa 15. Verde segue sozinho, vermelho vai pra você.', dec:['D23']}
+    ], ends:[['Segue no fluxo da issue','to']]},
+   {id:'nada', nm:'Nada mudou', ex:'', st:[], ends:[['Nada, sem gastar modelo','end']]}
+  ]},
+ {id:'proj', nm:'Projetos (começo do dia)', pur:'Os projetos são o foco: o dia começa por eles.', trig:'primeira coisa da manhã; às segundas, o texto da semana.', st:[
+  {nm:'Rodada do dia', who:'claude', txt:'[[/projeto]]: status pelo tracker, Bitbucket e Jira; flags; uso; erros das últimas 24h. Grava, publica a página no S3 e commita no Docs.'},
+  {nm:'Alimenta o plano', who:'hermes', txt:'O estado de cada projeto abre a proposta do dia.', gaps:['Hermes ler tracker e projeto.json (ou a aba gravar etapa e trilha na tarefa)']},
+  {nm:'Texto da semana', who:'claude', txt:'Às segundas, [[/projeto-status]]: um bloco por projeto.'},
+  {nm:'Você cola no card', who:'voce', gate:true, txt:'A skill nunca posta sozinha no Kanban: entrega o texto e você cola.'}
+ ]}
+];
+
+var HERO = [
+ {nm:'Começo do dia', wf:'plano', st:[['Projetos','claude'],['Junta Jira e tarefas','hermes'],['Propõe o dia','hermes'],['Você escolhe','voce',1],['Abas trabalham','claude'],['Aprova o plano','voce',1],['Abre a PR','claude']]},
+ {nm:'O dia inteiro: mensagens', wf:'mensagem', st:[['Teams ou você','fonte'],['Classifica','hermes'],['Ramal do tipo','hermes'],['Aba analisa','claude'],['Você decide ou envia','voce',1]]},
+ {nm:'De lado, sempre: PRs', wf:'pr', st:[['Bitbucket','fonte'],['Vigia','hermes'],['Mudou algo?','hermes'],['/pr-review','claude'],['Relevância alta','voce',1]]}
+];
+
+var PLANEX = [
+ ['1','DS-101 Ajuste no fechamento','Fechamento','existe, etapa 7 de 15 (L)','da 7 até a 9'],
+ ['2','DS-140 Campo novo na fatura','Fatura','não existe','criar; Discovery até você aprovar o escopo'],
+ ['3','DS-152 Erro no arredondamento','fora de projeto','não existe (R)','issue até a PR'],
+ ['4','Tarefa: revisar texto do e-mail','fora de projeto','não precisa','fazer direto'],
+ ['5 a 15','as outras issues','','','ficam paradas até você puxar']
+];
+
+var CALL = [
+ {nm:'Algo acorda o Hermes', who:'hermes', txt:'Mensagem nova, fim de turno de uma aba, ronda de PRs. Cada uma abre uma sessão própria, separada da sua conversa com ele. A resposta dessa sessão vai pro [[gateway.log]].'},
+ {nm:'Grava na tarefa', who:'hermes', txt:'A pergunta, a recomendação e as opções ficam na tarefa. É o único lugar que todas as sessões do Hermes enxergam.', gaps:['Campo esperando (com a pergunta) na tarefa']},
+ {nm:'Card e aviso', who:'app', txt:'A tarefa aparece como "esperando você", com som e aviso, do jeito que as abas já fazem hoje.', gaps:['Aviso de tarefa esperando você']},
+ {nm:'Você responde', who:'voce', gate:true, txt:'Gate de workflow: direto na aba, pelo card (decidido). Decisão que não tem aba, como criar tarefa e urgência: é a D19. Hoje nada impede o Hermes de responder um gate seu: o prompt dele chega na aba como se fosse você. A trava tem que ser do ClaudeManager: recusar prompt do Hermes enquanto a tarefa daquela aba está esperando você.', dec:['D19'], gaps:['Recusar prompt do Hermes em aba que está esperando você']},
+ {nm:'Hermes retoma', who:'hermes', txt:'Na aba, o fim do seu turno já acorda o Hermes. No chat, a sua conversa lê as pendências das tarefas toda vez que você fala com ele.'}
+];
+
+var FIXED = [
+ ['Aprovação', [
+  ['Plano nunca passa sozinho: Discovery e Feature Planning (M e L) são seus',''],
+  ['PR: todo fluxo termina abrindo a PR. Você não revisa as suas, e mergear sozinho é raro: não é o padrão','D1'],
+  ['Jira: comentário e transição automáticos quando fazem parte do fluxo','D2'],
+  ['Gates técnicos: o Hermes responde quando a evidência está verde','D6'],
+  ['Achados da análise do plano: coisa grande é sua; o que o bot souber responder, ele segue','D7'],
+  ['Migration e testes manuais: você roda a migration e dá o ok do placar','D8'],
+  ['Investigação sem aprovação, podendo ler produção (banco e CloudWatch, só leitura)','D3']]],
+ ['Plano do dia', [
+  ['Só Jira e tarefas do ClaudeManager. PRs e projetos correm de lado',''],
+  ['Fechado no começo do dia, junto com os projetos; depois é tocar o que está pendente','D13'],
+  ['Você escolhe o que inicia e de qual etapa até qual etapa',''],
+  ['A trilha quem determina é o Claude. Eu só mostro a trilha escolhida no plano e no card, sem gate','D5'],
+  ['Sem teto de abas: você calibra com os dias','D4'],
+  ['Você fala com o Hermes o dia inteiro','']]],
+ ['Mensagens', [
+  ['Entra a que parecer pedido, dúvida ou bug, de qualquer pessoa. Você também encaminha mensagem na mão','D9'],
+  ['O fluxo ramifica pelo tipo e termina em resposta enviada, aguardando a pessoa, ou tarefa',''],
+  ['Pedido de trabalho novo: análise primeiro (vale a pena? é o melhor jeito?), recomendação, e você decide se cria e a urgência',''],
+  ['Urgência: hoje por fora do plano, próximo plano do dia, ou outro dia',''],
+  ['Mensagem no Teams quem envia é você','']]],
+ ['PRs e projetos', [
+  ['PR alheia segue a /pr-review como ela é; o que falta é rodar a rotina várias vezes. Relevância alta vem pra você','D10'],
+  ['PR sempre vigiada: mudou, age',''],
+  ['Projetos atualizam no começo do dia e dão o escopo do dia','']]],
+ ['Operação', [
+  ['Roteador: Codex no Plus, modelo terra em medium',''],
+  ['Abas: Opus em medium pra quase tudo; Sonnet pro trivial e pra explicação','D15'],
+  ['Subir com um atalho de dois cliques: gateway e a UI do Hermes','D11'],
+  ['Gate de aba você responde direto na aba, pelo card','D12'],
+  ['Interface: só a UI do Hermes, sem Telegram','']]],
+ ['Identidade', [
+  ['Respostas curtas, em blocos numerados, última linha com o que espera você','D14'],
+  ['Memória: arquivos embutidos + skills + busca de sessão, sem provider externo','D16'],
+  ['SOUL, USER e memória refeitos do zero','']]]
+];
+
+var DECS = [
+ {id:'D17', g:'Mensagens', q:'Bug investigado que precisa de correção no código', why:'A investigação é automática. A correção é trabalho novo, e você disse que trabalho novo não nasce sozinho.', opts:[
+   {k:'a', t:'Segue o ramal de trabalho novo: recomendação, e você decide se cria e quando', rec:1},
+   {k:'b', t:'O Hermes já cria a tarefa e põe no próximo plano do dia'},
+   {k:'c', t:'Se for produção parada, o Hermes abre a correção na hora e te avisa'}]},
+ {id:'D18', g:'Mensagens', q:'Quem decide a urgência', why:'Três saídas: hoje por fora do plano, próximo plano do dia, outro dia. As três cabem num campo de data na tarefa.', opts:[
+   {k:'a', t:'O agente recomenda e você decide sempre', rec:1},
+   {k:'b', t:'O Hermes decide sozinho o que vai pra outro dia; só te chama quando recomenda "hoje"'}]},
+ {id:'D19', g:'Mensagens', q:'Onde você responde "cria ou não, e quando"', why:'Não é gate de aba, então a D12 não cobre. Você fala com o Hermes o dia inteiro, e a conversa dele lê as pendências das tarefas.', opts:[
+   {k:'a', t:'No chat do Hermes ("cria a do fulano pra hoje")', rec:1},
+   {k:'b', t:'Em botões no card do ClaudeManager'},
+   {k:'c', t:'Nos dois'}]},
+ {id:'D20', g:'Mensagens', q:'Pedido que você recusa ou adia', why:'A pessoa continua esperando uma resposta.', opts:[
+   {k:'a', t:'O Hermes manda rascunhar a resposta explicando, e você envia', rec:1},
+   {k:'b', t:'Só arquiva; você responde por conta'}]},
+ {id:'D21', g:'Mensagens', q:'Tom do rascunho de resposta', why:'Você disse que a resposta e a análise "têm essa oficialidade" e eu não entendi a frase. Se era sobre o tom, é aqui. Medido em 78 linhas suas no teams-copilot: mediana de 5 palavras, quase sempre minúscula no começo e sem ponto final, em rajadas de uma linha. Rascunho que foi aceito: 1 a 3 linhas, pede o ID que falta, não promete nada.', opts:[
+   {k:'a', t:'Como você escreve no Teams: curto e direto, no molde das suas respostas reais', rec:1},
+   {k:'b', t:'Mais formal: conclusão, evidência (query, log, link) e próximo passo'},
+   {k:'c', t:'Curto na mensagem, com a análise completa guardada no card'}]},
+ {id:'D28', g:'Mensagens', q:'De onde entra mensagem', why:'Você fechou "de qualquer pessoa". Falta o lugar. A regra do teams-copilot era esta, e ela segurou bem o ruído.', opts:[
+   {k:'a', t:'Conversa direta sempre; grupo só quando te mencionam; canal não', rec:1},
+   {k:'b', t:'Conversa direta e todo grupo; canal não'},
+   {k:'c', t:'Tudo, inclusive canal'}]},
+ {id:'D22', g:'PRs', q:'O que chega em você numa PR alheia', why:'A skill não tem escala de relevância: tem tier de risco (Baixo, Médio, Alto). Do jeito que está, todo approve fora do Baixo pede o seu sim, um por commit: no log do gate são 5 approves automáticos contra 43 que te perguntaram. Tirar o sim do Médio é mudar a skill.', opts:[
+   {k:'a', t:'Você analisa: Alto, Médio com pendência, achado de segurança, PR do CEO e de autor não dev. Médio limpo: um sim em lote. Baixo: aprova sozinha, como hoje', rec:1},
+   {k:'b', t:'Como a skill faz hoje: todo approve fora do Baixo pede o seu sim, um por um'},
+   {k:'c', t:'Médio limpo também aprova sozinho (muda o gate da skill)'}]},
+ {id:'D23', g:'PRs', q:'Quando uma PR sua é mergeada', why:'A etapa 15 do dev-workflow (staging-smoke e repasse ao QA) hoje começa quando você avisa o merge, e o texto dela diz "sem polling". Detalhe achado: a sincronização do Jira da /pr-review move a issue pra QA antes do smoke de staging rodar.', opts:[
+   {k:'a', t:'O trilho de PRs vê o merge e retoma a etapa 15 sozinho', rec:1},
+   {k:'b', t:'Você avisa o merge, como hoje'}]},
+ {id:'D24', g:'PRs', q:'Aba da ronda de PRs', why:'O Hermes consegue abrir aba e não consegue fechar. Além disso, duas rondas ao mesmo tempo colidem no worktree de review da skill, então é uma ronda por vez de qualquer jeito.', opts:[
+   {k:'a', t:'Uma aba fixa de PRs, reaproveitada a cada ronda', rec:1},
+   {k:'b', t:'Aba nova por ronda, e o Hermes ganha um jeito de fechar aba'}]},
+ {id:'D25', g:'Plano do dia', q:'Fechamento do dia', why:'O plano de amanhã começa melhor se alguém registrou onde cada coisa parou.', opts:[
+   {k:'a', t:'O Hermes fecha o dia: o que andou, o que parou, o que fica pra amanhã', rec:1},
+   {k:'b', t:'Não precisa; o plano de amanhã lê o estado das tarefas'}]},
+ {id:'D26', g:'Operação', q:'E o Fable?', why:'A sua correção deixou Opus em medium como base e Sonnet pro trivial. Antes você tinha citado Fable pro complexo.', opts:[
+   {k:'a', t:'Só quando você pedir numa tarefa', rec:1},
+   {k:'b', t:'O Hermes sobe pra Fable na trilha L e em investigação que o Opus não fechou'},
+   {k:'c', t:'Fora da régua'}]},
+ {id:'D27', g:'Operação', q:'Por onde começar a construir', why:'Você falou em criar várias skills de início. Eu começaria por uma. A ronda de PRs parecia a mais barata, mas a skill escreve pra fora (comentário, approve, push, Jira) e não guarda o que já fez: antes de rodar sozinha ela precisa aceitar uma PR só. Mensagens é só leitura e rascunho pra você.', opts:[
+   {k:'a', t:'Mensagens primeiro, depois a ronda de PRs, depois o plano do dia', rec:1},
+   {k:'b', t:'Ronda de PRs primeiro'},
+   {k:'c', t:'Plano do dia primeiro'},
+   {k:'d', t:'Várias skills ao mesmo tempo'}]}
+];
+
+var CFG = [
+ ['Hermes','Login do provider (Codex, ChatGPT Plus)','mudar','hermes login, ou hermes auth add openai-codex','O token caiu em agosto (401 por dias). Refazer e descobrir o que derruba.'],
+ ['Hermes','Modelo do roteador','mudar','config.yaml: model.default (hoje gpt-5.6-luna), agent.reasoning_effort (já medium)','Alvo: terra em medium. O cache local lista gpt-5.6-terra.'],
+ ['Hermes','Modelo e versão declarados ao ClaudeManager','mudar','config.yaml: mcp_servers.claudemanager.env (HERMES_MODEL, HERMES_CONFIG_HASH, HERMES_VERSION)','Entram no hash das propostas. A versão declarada é 0.19.1; o código instalado diz 0.20.0.'],
+ ['Hermes','Como sobe','mudar','atalho novo que roda gateway-service/Hermes_Gateway.vbs e hermes desktop','Decidido: dois cliques. A UI sozinha dá chat e rondas; a porta 8644, que recebe evento do ClaudeManager, só abre com o gateway.'],
+ ['Hermes','Rota de eventos do ClaudeManager','mudar','config.yaml: platforms.webhook.extra.routes.claudemanager-events (porta 8644)','O prompt ainda diz que todo prompt pede aprovação. Com a entrega padrão (log) a resposta vira 200 caracteres no gateway.log. Só a primeira skill da rota carrega: ou uma skill despachante, ou uma rota por tipo de evento.'],
+ ['Hermes','Rondas agendadas','falta','hermes cron create "horário" "prompt" --name --skill --model --script','Nenhum job rodou até hoje. Cada ronda é sessão nova, com o SOUL carregado. Criar os jobs depois de trocar o modelo: job criado antes fica preso ao modelo antigo e é pulado. Com --script a saída do script entra no prompt; com --no-agent o script é a ronda inteira e saída vazia não faz nada.'],
+ ['Hermes','Skill da ponte','mudar','skills/claudemanager/claudemanager-bridge/SKILL.md','Não cita send_owned_prompt nem as tools novas.'],
+ ['Hermes','Skills dos fluxos','falta','skills/claudemanager/nome/SKILL.md (frontmatter: name, description)','Uma por fluxo: mensagens, plano do dia, dirigir issue, ronda de PRs, e a regra comum de "esperando você".'],
+ ['Hermes','SOUL.md','mudar','SOUL.md na raiz do Hermes','Genérico, sem papel de orquestrador. Rascunho novo sai das decisões desta página.'],
+ ['Hermes','USER.md e MEMORY.md','mudar','memories/; tetos em config.yaml: memory.user_char_limit 1375, memory_char_limit 2200','Perto do teto e se contradizem sobre aprovação.'],
+ ['Hermes','Aprovação de escrita na memória','mudar','config.yaml: memory.write_approval = true','A cada 10 turnos ele reescreve memória e skills sozinho, em segundo plano. Com isso ligado, a escrita espera sua revisão.'],
+ ['Hermes','Shell e arquivos do próprio Hermes','decidir','hermes tools disable terminal file code_execution --platform cli, ou config.yaml: agent.disabled_toolsets','Na UI e nas rondas ele tem terminal e arquivo, e escrita de arquivo nunca pergunta. Se desligar arquivo, ele não lê tracker nem projeto.json: aí etapa e trilha precisam chegar pela tarefa.'],
+ ['Hermes','O que a ronda agendada carrega','confirmar','cron/scheduler.py: skip_memory=True, SOUL sempre','Não fechei se MEMORY e USER entram no prompt da ronda. Por segurança: o que a ronda precisa saber fica no SOUL e nas skills.'],
+ ['Hermes','Painel dentro da UI do Hermes','confirmar','desktop-plugins/nome/plugin.js','Não achei como um painel chamar uma tool de MCP. O card no ClaudeManager resolve por enquanto.'],
+ ['Hermes','Servidor MCP do ClaudeManager','existe','config.yaml: mcp_servers.claudemanager (stdio para 127.0.0.1:8787)',''],
+ ['Hermes','Mecanismo de memória','existe','arquivos embutidos + skills + busca de sessão','Decidido: sem provider externo.'],
+ ['ClaudeManager','Prompt sem aprovação em aba que o Hermes abriu','existe','config.json: hermes_auto_prompt_groups = ["clones"]; a posse da aba vem do diário de ações','Lido no código, não exercitado nesta rodada.'],
+ ['ClaudeManager','Contrato de aprovação num estado só','mudar','agent_contracts_check, approval_flow_check, integrations/hermes/claudemanager-orchestrator.md','Os dois testes falham no HEAD: ainda descrevem "todo prompt pede aprovação".'],
+ ['ClaudeManager','Hermes criar e editar tarefa, ler descrição','falta','terminal/agent_gateway.py (hoje só list_work_items, sem description)','Reusa a lógica de terminal/task_tools.py.'],
+ ['ClaudeManager','Campos novos na tarefa','falta','terminal/work_items.py: planned_for, etapa-alvo do dia, esperando (com a pergunta), result, reply_draft','planned_for cobre o plano e a urgência. Trilha, etapa atual e projeto continuam no tracker e no projeto.json.'],
+ ['ClaudeManager','Abrir aba com modelo, esforço, prompt, tarefa e permissão','falta','open_session aceita só request_id e group_id; pty_manager não monta modelo',''],
+ ['ClaudeManager','Fechar ou reaproveitar aba','falta','o gateway não tem tool de fechar aba','D24.'],
+ ['ClaudeManager','Hermes ler a última resposta da aba','falta','mod: turn.complete traz answer; mandar junto do Stop e expor no gateway','Visto no tipo do mod, não testado de ponta a ponta.'],
+ ['ClaudeManager','Evento de mensagem nova do Teams','falta','terminal/hermes_events.py (hoje: task_completed, permission_requested, process_exited)','A leitura do Teams já existe; falta publicar.'],
+ ['ClaudeManager','Saber que você enviou a resposta','falta','terminal/teams_graph.py: o parse marca from_me, mas list_recent devolve só mensagens dos outros','Sem isso, mandar o card pra "aguardando" continua manual.'],
+ ['ClaudeManager','Recusar prompt do Hermes em aba esperando você','falta','agent_gateway._handle_owned_prompt: hoje só confere grupo e se o Hermes abriu a aba','É o que faz "plano nunca passa sozinho" valer de verdade. Sem isso a regra é só instrução no SOUL.'],
+ ['ClaudeManager','Aviso de tarefa esperando você','falta','card no topo, som e aviso, como as abas hoje','É onde o "me chama" cai.'],
+ ['ClaudeManager','Checagem de mudança de PR sem modelo','falta','script de ronda no Hermes (hermes cron --script) comparando a lista de PRs com a foto anterior','Uma chamada por repo. Saída vazia pula o agente.'],
+ ['ClaudeManager','Credencial do Bitbucket ao alcance do Hermes','confirmar','BITBUCKET_EMAIL e BITBUCKET_API_TOKEN existem no ambiente desta sessão','Não conferi se vêm do Windows (o Hermes herdaria) ou do settings do Claude (não herdaria).'],
+ ['ClaudeManager','Tools da aba pra tarefas','existe','mods/claudemanager-bridge/.mcp.json: list_tasks, create_task, update_task','Valem depois de reiniciar o app.'],
+ ['ClaudeManager','Parada de emergência do agente','existe','agent_gateway.set_emergency_stop',''],
+ ['Skills do clones','Fluxo de issue e de feature','existe','/workflow-issue-to-pr, /dev-workflow, /ship-pr',''],
+ ['Skills do clones','PRs e projetos','existe','/pr-review, bitbucket, /projeto, /projeto-status, /daily','/projeto grava, publica no S3 e commita no Docs.'],
+ ['Skills do clones','Investigação','existe','bug-analyst, touchpay-debugging, database-queries, cloudwatch','A database-queries documenta o acesso como só leitura, forçado pelo MCP (lido, não testado).'],
+ ['Skills do clones','/pr-review rodando em ronda','falta','clones/.claude/skills/pr-review: escolhe modo, não PR; não guarda o que já revisou','Precisa aceitar uma PR só como alvo. Sem isso cada ronda refaz a fila inteira.'],
+ ['Skills do clones','Gate de approve e merge','decidir','clones/.claude/hooks/gate-pr-approve-merge.config.json (modo aviso)','Em modo aviso ele nunca bloqueia: só o texto da skill segura approve e merge. Com o Hermes mandando prompt, vale pensar em modo bloqueio.'],
+ ['Skills do clones','Roteiros de análise de mensagem','falta','prompts novos: investigar bug, conferir dúvida, analisar pedido novo','Nascem com a skill de mensagens.'],
+ ['Skills do clones','Como a aba se comporta sem você nos gates','confirmar','dev-workflow e issue-to-pr com o Hermes respondendo','Nunca rodou assim.'],
+ ['Operação','Limite semanal do Claude','confirmar','barra de título do ClaudeManager','77% usado na leitura de hoje. Sem teto de abas, é isso que segura.']
+];
+var ESTADOS = [['todos','Todos'],['falta','Falta'],['mudar','Mudar'],['decidir','Decidir'],['confirmar','A confirmar'],['existe','Existe']];
+var ESTLBL = {existe:'Existe', mudar:'Mudar', falta:'Falta', decidir:'Decidir', confirmar:'A confirmar'};
+
+var PHASES = [
+ {nm:'Religar', who:'hermes', txt:'Login do provider, modelo terra em medium, atalho de dois cliques, contrato de aprovação num estado só.', prova:'O chat do Hermes lista sessões e tarefas; os dois testes de contrato passam.'},
+ {nm:'SOUL e USER', who:'voce', gate:true, txt:'Com as decisões fechadas eu escrevo o rascunho do SOUL e do USER e você corrige. Os atuais vão pra backup.', prova:'Arquivos novos no Hermes; os antigos guardados.'},
+ {nm:'Fatia de mensagem', who:'claude', txt:'O Hermes criar o card com a chave do Teams pelo gateway, o evento de mensagem nova, a skill de mensagens com os ramais e o roteiro de análise de cada classe. Vem primeiro porque é só leitura e rascunho pra você: nada sai pra fora.', prova:'Uma mensagem de teste de cada classe segue o ramal certo até o card, sem você tocar.'},
+ {nm:'Ronda de PRs', who:'claude', txt:'Script de mudança, a /pr-review aceitando uma PR só, o Hermes guardando o que já foi revisado, e a regra de nunca mandar "sim".', prova:'Um dia inteiro de rondas sem comentário repetido e sem approve que você não deu.'},
+ {nm:'Plano do dia', who:'hermes', txt:'Campo planned_for, leitura de tracker e projeto.json, skill do plano.', prova:'"Hoje a 1, a 2 e a 3, da etapa X até a Y" marca as tarefas e só elas ganham aba.'},
+ {nm:'Dirigir issues', who:'claude', txt:'Skill que toca a trilha R até a PR e as trilhas M e L entre os seus gates.', prova:'Uma issue R de ponta a ponta; uma feature M com você só nos gates.'}
+];
+
+var HIST = [
+ ['Só reagia, nunca teve rotina','91 das 92 sessões do gateway vieram de webhook (26/08 a 09/09). Nenhum job agendado rodou.'],
+ ['A resposta não chegava em ninguém','No último wake (09/09) ele gastou 6 chamadas pra escrever "evento verificado" no chat do próprio webhook. Só esse wake foi lido.'],
+ ['O login do provider caiu por dias','222 das 280 falhas gravadas são 401 entre 05 e 07/08: token invalidado até refazer o login. Caiu de novo em 10/08.'],
+ ['Cota: um dia só','47 falhas de 429 em 04/09.'],
+ ['Nada religa o gateway','O atalho de autostart está na pasta de desativados. Hoje a porta do ClaudeManager escuta e a do Hermes não.'],
+ ['Memória cheia e contraditória','USER.md e MEMORY.md perto do teto, um dizendo "aprovação só pra enviar prompt" e o outro "aprovação pra abrir aba e enviar prompt".']
+];
+
+/* estado */
+var KEY = 'hermes-fluxos-v3';
+var S = {dec:{}, notes:{}};
+var SELF = location.search.indexOf('selftest') >= 0;
+if (!SELF) try { var raw = localStorage.getItem(KEY); if (raw) { var p = JSON.parse(raw); S.dec = p.dec || {}; S.notes = p.notes || {}; } } catch (e) {}
+function save(){ if (!SELF) { try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (e) {} } count(); }
+
+function el(tag, attrs, kids){
+  var n = document.createElement(tag), k;
+  if (attrs) for (k in attrs) {
+    if (k === 'class') n.className = attrs[k];
+    else if (k === 'text') n.textContent = attrs[k];
+    else if (k.slice(0,2) === 'on') n.addEventListener(k.slice(2), attrs[k]);
+    else n.setAttribute(k, attrs[k]);
+  }
+  (kids || []).forEach(function(c){ if (c == null) return; n.appendChild(typeof c === 'string' ? document.createTextNode(c) : c); });
+  return n;
+}
+function rich(tag, cls, s){
+  var n = el(tag, {class: cls || ''}), parts = String(s).split(/\[\[|\]\]/), i;
+  for (i = 0; i < parts.length; i++) { if (!parts[i]) continue; n.appendChild(i % 2 ? el('code', {text: parts[i]}) : document.createTextNode(parts[i])); }
+  return n;
+}
+function byId(id){ return document.getElementById(id); }
+function decById(id){ for (var i = 0; i < DECS.length; i++) if (DECS[i].id === id) return DECS[i]; return null; }
+
+function lineNode(stations, selected, onPick){
+  var ul = el('ul', {class:'line'});
+  stations.forEach(function(s, i){
+    var open = (s.dec || []).filter(function(d){ return decById(d) && !S.dec[d]; }).length;
+    ul.appendChild(el('li', {class:'st ' + s.who + (s.gate ? ' gate' : ''), 'data-on': i === selected ? '1' : '0'}, [
+      el('button', {type:'button', 'aria-pressed': i === selected ? 'true' : 'false', onclick:function(){ onPick(i); }}, [
+        el('span', {class:'dot'}), el('span', {class:'nm', text:s.nm}), el('span', {class:'who', text: WHO[s.who]}),
+        open ? el('span', {class:'flag', text:String(open), title: open + ' decisão em aberto'}) : null
+      ])
+    ]));
+  });
+  return el('div', {class:'linewrap'}, [ul]);
+}
+function detailNode(s){
+  var det = el('div', {class:'detail ' + s.who}, [
+    el('h3', null, [s.nm, s.prop ? el('span', {class:'tag', text:'proposta'}) : null]),
+    el('p', {class:'meta', text:'Quem age: ' + WHO[s.who] + (s.gate ? '. O fluxo para aqui até você responder.' : '')}),
+    rich('p', '', s.txt)
+  ]);
+  if (s.gaps && s.gaps.length) {
+    det.appendChild(el('p', {class:'meta', text:'Falta no ClaudeManager pra este passo:'}));
+    det.appendChild(el('ul', {class:'gap'}, s.gaps.map(function(g){ return el('li', {text:g}); })));
+  }
+  (s.dec || []).forEach(function(id){ var n = decNode(id); if (n) det.appendChild(n); });
+  return det;
+}
+
+var decSeq = 0;
+function decNode(id){
+  var d = decById(id); if (!d) return null;
+  var name = 'r' + (decSeq++) + id;
+  var box = el('div', {class:'dec' + (S.dec[id] ? ' done' : ''), 'data-dec': id}, [
+    el('div', {class:'dec-h'}, [el('span', {class:'id', text:id}), el('span', {class:'q', text:d.q})]),
+    el('p', {class:'why', text:d.why})
+  ]);
+  var opts = el('div', {class:'opts', role:'radiogroup', 'aria-label': d.q});
+  d.opts.forEach(function(o){
+    var inp = el('input', {type:'radio', name:name, value:o.k});
+    if (S.dec[id] === o.k) inp.checked = true;
+    inp.addEventListener('change', function(){ S.dec[id] = o.k; save(); syncDec(id); renderWf(); renderCall(); });
+    opts.appendChild(el('label', {class:'opt' + (S.dec[id] === o.k ? ' on' : '')}, [inp, el('span', {text:o.t}), o.rec ? el('span', {class:'rec', text:'sugestão'}) : null]));
+  });
+  box.appendChild(opts);
+  var note = el('input', {class:'note', placeholder:'Comentário (opcional)', 'aria-label':'Comentário sobre ' + id});
+  note.value = S.notes[id] || '';
+  note.addEventListener('input', function(){ S.notes[id] = note.value; save(); document.querySelectorAll('[data-dec="' + id + '"] .note').forEach(function(n){ if (n !== note) n.value = note.value; }); });
+  box.appendChild(note);
+  return box;
+}
+function syncDec(id){
+  document.querySelectorAll('[data-dec="' + id + '"]').forEach(function(box){
+    box.classList.toggle('done', !!S.dec[id]);
+    box.querySelectorAll('input[type=radio]').forEach(function(r){ r.checked = r.value === S.dec[id]; r.parentNode.classList.toggle('on', r.checked); });
+  });
+}
+
+function renderHero(){
+  var h = byId('hero'); h.textContent = '';
+  HERO.forEach(function(L){
+    h.appendChild(el('p', {class:'linename', text:L.nm}));
+    var sts = L.st.map(function(s){ return {nm:s[0], who:s[1], gate:!!s[2]}; });
+    h.appendChild(lineNode(sts, -1, function(){ pickWf(L.wf); byId('fluxos').scrollIntoView(); }));
+  });
+}
+
+var curWf = 'mensagem', curSel = {};
+function pickWf(id){ curWf = id; renderWf(); }
+function noteInput(key, ph, cls){
+  var n = el(cls === 'wfnote' ? 'textarea' : 'input', {class:cls, placeholder:ph, 'aria-label':ph});
+  n.value = S.notes[key] || '';
+  n.addEventListener('input', function(){ S.notes[key] = n.value; save(); });
+  return n;
+}
+function renderWf(){
+  var tabs = byId('wf-tabs'); tabs.textContent = '';
+  WFS.forEach(function(w){
+    tabs.appendChild(el('button', {class:'tab', type:'button', role:'tab', 'aria-selected': w.id === curWf ? 'true' : 'false', text:w.nm, onclick:function(){ pickWf(w.id); }}));
+  });
+  var w = WFS.filter(function(x){ return x.id === curWf; })[0];
+  var sel = curSel[w.id] || {b:-1, s:0};
+  var panel = byId('wf-panel'); panel.textContent = '';
+  panel.appendChild(el('h3', {text:w.nm}));
+  panel.appendChild(el('p', {class:'sub', text:w.pur + ' Começa quando: ' + w.trig}));
+  panel.appendChild(lineNode(w.st, sel.b === -1 ? sel.s : -1, function(i){ curSel[w.id] = {b:-1, s:i}; renderWf(); }));
+  if (sel.b === -1) panel.appendChild(detailNode(w.st[sel.s]));
+  if (w.plan) panel.appendChild(planNode());
+  if (w.br) {
+    panel.appendChild(el('h3', {text:w.brTitle, style:'margin-top:22px'}));
+    if (w.brNote) panel.appendChild(el('p', {class:'sub', text:w.brNote}));
+    var tree = el('div', {class:'tree'});
+    w.br.forEach(function(b, bi){
+      var box = el('div', {class:'br', 'data-br': b.id}, [
+        el('div', {class:'br-h'}, [el('span', {class:'br-nm', text:b.nm}), b.ex ? el('span', {class:'br-ex', text:b.ex}) : null])
+      ]);
+      if (b.st.length) box.appendChild(lineNode(b.st, sel.b === bi ? sel.s : -1, function(i){ curSel[w.id] = {b:bi, s:i}; renderWf(); }));
+      var ends = el('ul', {class:'ends'}, [el('li', {class:'lbl', text:'Termina em:'})]);
+      b.ends.forEach(function(e){ ends.appendChild(el('li', {class:'end' + (e[1] === 'to' ? ' to' : ''), text:e[0]})); });
+      box.appendChild(ends);
+      if (sel.b === bi) box.appendChild(detailNode(b.st[sel.s]));
+      box.appendChild(noteInput('br_' + w.id + '_' + b.id, 'O que mudar neste ramal?', 'brnote'));
+      tree.appendChild(box);
+    });
+    panel.appendChild(tree);
+    panel.appendChild(el('p', {class:'sub', style:'margin-top:8px', text:'Quadrado cheio: o fluxo acaba ali. Círculo vazio: continua em outro ramal ou trilho.'}));
+  }
+  panel.appendChild(el('h3', {text:'Suas notas sobre este fluxo', style:'margin-top:18px'}));
+  panel.appendChild(noteInput('wf_' + w.id, 'Passo que falta, ordem errada, ramal que não existe, coisa que você não quer.', 'wfnote'));
+}
+function planNode(){
+  var tb = el('tbody');
+  PLANEX.forEach(function(r){ tb.appendChild(el('tr', null, r.map(function(c){ return el('td', {text:c}); }))); });
+  var t = el('table', {class:'ex'}, [el('thead', null, [el('tr', null, ['#','Item','Projeto','Dev-workflow','Hoje'].map(function(h){ return el('th', {text:h}); }))]), tb]);
+  return el('div', {style:'margin-top:20px'}, [el('h3', {text:'Como a proposta do dia chega pra você'}), el('p', {class:'sub', text:'Exemplo inventado, só pra discutir o formato. Você responde por número e ajusta a coluna "Hoje".'}), t]);
+}
+
+var curCall = 0;
+function renderCall(){
+  var box = byId('call'); box.textContent = '';
+  box.appendChild(lineNode(CALL, curCall, function(i){ curCall = i; renderCall(); }));
+  box.appendChild(detailNode(CALL[curCall]));
+}
+
+function renderDecs(){
+  var fx = byId('fixed'); fx.textContent = '';
+  FIXED.forEach(function(g){
+    fx.appendChild(el('p', {class:'fixgrp', text:g[0]}));
+    fx.appendChild(el('ul', {class:'fixed'}, g[1].map(function(f){ return el('li', null, [f[0], f[1] ? el('small', {text:'  ' + f[1]}) : null]); })));
+  });
+  var fn = byId('fixnote'); fn.value = S.notes.fixed || '';
+  fn.addEventListener('input', function(){ S.notes.fixed = fn.value; save(); });
+  var box = byId('dec-list'); box.textContent = '';
+  var groups = [];
+  DECS.forEach(function(d){ if (groups.indexOf(d.g) < 0) groups.push(d.g); });
+  groups.forEach(function(g, gi){
+    box.appendChild(el('p', {class:'grp', text:g, style: gi ? '' : 'margin-top:0'}));
+    DECS.filter(function(d){ return d.g === g; }).forEach(function(d){ box.appendChild(decNode(d.id)); });
+  });
+}
+
+var curEst = 'todos';
+function renderCfg(){
+  var f = byId('cfg-filter'); f.textContent = '';
+  ESTADOS.forEach(function(e){
+    var n = e[0] === 'todos' ? CFG.length : CFG.filter(function(r){ return r[2] === e[0]; }).length;
+    f.appendChild(el('button', {class:'chip', type:'button', 'aria-pressed': curEst === e[0] ? 'true' : 'false', text:e[1] + ' ' + n, onclick:function(){ curEst = e[0]; renderCfg(); }}));
+  });
+  var box = byId('cfg-list'); box.textContent = '';
+  var groups = [];
+  CFG.forEach(function(r){ if (groups.indexOf(r[0]) < 0) groups.push(r[0]); });
+  var any = false;
+  groups.forEach(function(g){
+    var rows = CFG.filter(function(r){ return r[0] === g && (curEst === 'todos' || r[2] === curEst); });
+    if (!rows.length) return; any = true;
+    box.appendChild(el('p', {class:'grp', text:g, style: box.childNodes.length ? '' : 'margin-top:0'}));
+    var tb = el('tbody');
+    rows.forEach(function(r){
+      tb.appendChild(el('tr', null, [
+        el('td', null, [el('strong', {text:r[1]}), r[4] ? el('div', {class:'onde', text:r[4]}) : null]),
+        el('td', null, [el('span', {class:'es e-' + r[2], text:ESTLBL[r[2]]})]),
+        el('td', {class:'onde', text:r[3]})
+      ]));
+    });
+    box.appendChild(el('table', null, [el('thead', null, [el('tr', null, [el('th', {text:'Ponto'}), el('th', {text:'Estado'}), el('th', {text:'Onde mora'})])]), tb]));
+  });
+  if (!any) box.appendChild(el('p', {class:'sub', text:'Nenhum ponto neste estado.'}));
+}
+
+var curPh = 0;
+function renderPhases(){
+  var box = byId('phases'); box.textContent = '';
+  box.appendChild(lineNode(PHASES, curPh, function(i){ curPh = i; renderPhases(); }));
+  var p = PHASES[curPh];
+  box.appendChild(el('div', {class:'detail ' + p.who}, [el('h3', {text:p.nm}), el('p', {text:p.txt}), el('p', {class:'meta', text:'Prova de que ficou pronto: ' + p.prova})]));
+}
+
+function renderHist(){
+  var tb = el('tbody');
+  HIST.forEach(function(r){ tb.appendChild(el('tr', null, [el('td', null, [el('strong', {text:r[0]})]), el('td', {class:'onde', text:r[1]})])); });
+  byId('hist').appendChild(el('table', null, [tb]));
+}
+
+function count(){
+  var n = DECS.filter(function(d){ return S.dec[d.id]; }).length;
+  byId('count').textContent = n + ' de ' + DECS.length + ' decisões marcadas';
+}
+function buildOut(){
+  var L = ['Respostas da segunda rodada (fluxos do Hermes)', ''];
+  DECS.forEach(function(d){
+    var v = S.dec[d.id], o = d.opts.filter(function(x){ return x.k === v; })[0], n = S.notes[d.id];
+    L.push(d.id + ' (' + d.q + '): ' + (o ? o.k + ' = ' + o.t : 'sem resposta') + (n ? ' | nota: ' + n : ''));
+  });
+  var bn = [];
+  WFS.forEach(function(w){ (w.br || []).forEach(function(b){ var v = S.notes['br_' + w.id + '_' + b.id]; if (v) bn.push('- ' + w.nm + ' / ' + b.nm + ': ' + v); }); });
+  if (bn.length) { L.push('', 'Notas por ramal:'); L = L.concat(bn); }
+  var wn = WFS.filter(function(w){ return S.notes['wf_' + w.id]; });
+  if (wn.length) { L.push('', 'Notas por fluxo:'); wn.forEach(function(w){ L.push('- ' + w.nm + ': ' + S.notes['wf_' + w.id]); }); }
+  if (S.notes.fixed) L.push('', 'Correção do que estava fechado: ' + S.notes.fixed);
+  return L.join('\n');
+}
+function copyOut(){
+  var t = byId('outtext'); t.value = buildOut();
+  var done = function(){ byId('copied').textContent = 'Copiado.'; };
+  if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(t.value).then(done, function(){ t.select(); try { document.execCommand('copy'); done(); } catch (e) {} });
+  else { t.select(); try { document.execCommand('copy'); done(); } catch (e) {} }
+}
+byId('copy').addEventListener('click', function(){ byId('copied').textContent = ''; byId('out').showModal(); copyOut(); });
+byId('copy2').addEventListener('click', copyOut);
+byId('close').addEventListener('click', function(){ byId('out').close(); });
+
+renderHero(); renderWf(); renderCall(); renderDecs(); renderCfg(); renderPhases(); renderHist(); count();
+
+if (SELF) { try {
+  var T = [];
+  T.push('branches=' + document.querySelectorAll('#wf-panel .br').length);
+  document.querySelectorAll('#wf-panel .br[data-br="pedido"] .st button')[3].click();
+  T.push('brst=' + document.querySelector('#wf-panel .br[data-br="pedido"] .detail h3').textContent);
+  document.querySelector('#wf-panel .br[data-br="pedido"] .detail input[type=radio]').click(); T.push('dec=' + JSON.stringify(S.dec));
+  T.push('synced=' + document.querySelectorAll('#dec-list [data-dec="D19"].done').length + '/' + document.querySelectorAll('#call [data-dec="D19"].done').length);
+  var bn = document.querySelector('#wf-panel .br[data-br="producao"] .brnote'); bn.value = 'nota de ramal'; bn.dispatchEvent(new Event('input'));
+  document.querySelectorAll('#wf-tabs .tab')[1].click(); T.push('plan=' + document.querySelectorAll('#wf-panel table.ex tbody tr').length);
+  document.querySelectorAll('#wf-tabs .tab')[4].click(); T.push('prbr=' + document.querySelectorAll('#wf-panel .br').length);
+  document.querySelectorAll('#hero .st button')[8].click(); T.push('hero=' + byId('wf-panel').querySelector('h3').textContent);
+  document.querySelectorAll('#call .st button')[2].click(); T.push('call=' + byId('call').querySelector('.detail h3').textContent);
+  document.querySelectorAll('#cfg-filter .chip')[1].click(); T.push('cfgrows=' + byId('cfg-list').querySelectorAll('tbody tr').length);
+  document.querySelectorAll('#phases .st button')[2].click(); T.push('ph=' + byId('phases').querySelector('.detail h3').textContent);
+  T.push('count=' + byId('count').textContent);
+  T.push('out=' + (buildOut().indexOf('nota de ramal') > 0) + '/' + buildOut().split('\n').length);
+  T.push('ids=' + DECS.map(function(d){ return d.id; }).join(','));
+  document.title = 'SELFTEST ' + T.join(' ; ');
+} catch (e) { document.title = 'SELFTEST FAIL ' + e.message; } }
+})();
+</script>
+</body>
+</html>

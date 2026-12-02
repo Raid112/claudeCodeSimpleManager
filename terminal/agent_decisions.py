@@ -66,7 +66,7 @@ class AuditStorageError(DecisionError):
     pass
 
 
-_PROCESS_LOCK = threading.RLock()
+_PROCESS_LOCK = globals().get("_PROCESS_LOCK") or threading.RLock()  # kept across a soft reload
 
 
 def _root() -> Path:
@@ -88,7 +88,7 @@ class _FileLock:
     def __enter__(self):
         self._handle = open(_lock_path(), "a+b")
         self._handle.seek(0)
-        if self._handle.tell() == 0:
+        if os.fstat(self._handle.fileno()).st_size == 0:
             self._handle.write(b"0")
             self._handle.flush()
         self._handle.seek(0)

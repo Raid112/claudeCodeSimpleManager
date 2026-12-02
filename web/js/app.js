@@ -135,6 +135,8 @@ class App {
         if (reloadSessionsBtn) {
             reloadSessionsBtn.addEventListener('click', () => this.refreshStatus());
         }
+        const softBtn = document.getElementById('soft-reload-btn');
+        if (softBtn) softBtn.addEventListener('click', () => this._softReload(softBtn));
         const dailyBtn = document.getElementById('daily-btn');
         if (dailyBtn) dailyBtn.addEventListener('click', () => this.workItemsUI.openDaily());
         // Sem DevTools aberto por padrão, a pasta de logs é a única porta de entrada do
@@ -261,6 +263,10 @@ class App {
         // webview. Keep the sidebar/tab projection fresh without requiring a restart.
         setInterval(async () => {
             await this._pollWake();
+            // Uma aba claude também cria item agora (terminal/task_tools.py), então o snapshot
+            // muda sem clique. Com um editor aberto (renomear, descrição) o redesenho espera
+            // o próximo tick. Olha o DOM, não uma flag: sem editor na tela, nada segura.
+            if (document.querySelector('.wi-desc-input, .sidebar-rename-input, .tab-rename-input')) return;
             await this.refreshWorkItems();
         }, 5000);
     }
@@ -346,7 +352,8 @@ class App {
 
     async closeTerminal(sessionId) {
         const info = this.terminals[sessionId];
-        if (!info) return;
+        if (!info || info._closing) return;
+        info._closing = true;   // the 5s refresh and completeWorkItem can both ask for the same tab
 
         // Dispose xterm + close WS
         info.instance.dispose();
@@ -414,6 +421,22 @@ class App {
         }
     }
 
+    _renderUsageLimits(serverTerminals) {
+        const el = document.getElementById('usage-limits');
+        if (!el) return;
+        const summary = UsageLimits.summarize(serverTerminals, Date.now());
+        el.hidden = !summary;
+        el.replaceChildren();
+        if (!summary) return;
+        for (const item of summary.items) {
+            const chip = document.createElement('span');
+            chip.className = `usage-chip ${item.level}`;
+            chip.textContent = item.text;
+            chip.title = `${item.title} (leitura há ${summary.ageSec}s)`;
+            el.appendChild(chip);
+        }
+    }
+
     async refreshStatus() {
         // Update alive status from backend
         const serverTerminals = await window.pywebview.api.get_terminals();
@@ -422,6 +445,7 @@ class App {
         for (const t of serverTerminals) {
             serverMap[t.id] = t;
         }
+        this._renderUsageLimits(serverTerminals);
 
         // Sessions opened through the Hermes gateway already have a PTY. Attach the
         // frontend to that PTY instead of opening a second one. This also makes the
@@ -500,6 +524,38 @@ class App {
                 } catch (e) { /* notifications are best-effort */ }
             }
         }
+    }
+
+    // Soft reload (terminal/hot_reload.py): new Python for the gateway, the Hermes
+    // publisher and the task tools; the tabs keep running. The label keeps the outcome
+    // (green done, amber "still needs the full restart", red error) until the next click,
+    // so "did it finish?" is answered by looking at the button.
+    async _softReload(btn) {
+        if (btn.classList.contains('busy')) return;
+        btn.className = 'titlebar-daily busy';
+        btn.textContent = '⏳ recarregando…';
+        let r;
+        try {
+            r = await window.pywebview.api.soft_reload();
+        } catch (e) {
+            r = { ok: false, summary: 'falhou: ' + (e && e.message || e), errors: [String(e)] };
+        }
+        r = r || { ok: false, summary: 'sem resposta', errors: [] };
+        const at = r.at ? ' ' + r.at.slice(0, 5) : '';
+        const hard = r.needs_restart || [];
+        let cls, label;
+        if (!r.ok) { cls = 'err'; label = '✗ soft' + at + ': ' + (r.summary || 'erro'); }
+        else if (hard.length) { cls = 'warn'; label = '⚠ soft' + at + ': falta restart (' + hard.length + ')'; }
+        else { cls = 'ok'; label = '✓ soft' + at + ': ' + (r.summary || 'ok'); }
+        btn.className = 'titlebar-daily ' + cls;
+        btn.textContent = label;
+        const lines = [r.summary || ''];
+        if (r.changed && r.changed.length) lines.push('Recarregado: ' + r.changed.join(', '));
+        if (r.restarted && r.restarted.length) lines.push('Subiu de novo: ' + r.restarted.join(', '));
+        if (hard.length) lines.push('Só com restart completo: ' + hard.join(', '));
+        if (r.errors && r.errors.length) lines.push('Erros: ' + r.errors.join(' | '));
+        btn.title = lines.filter(Boolean).join('\n');
+        if (typeof UiLog !== 'undefined' && UiLog.push) UiLog.push('soft.reload', { ok: !!r.ok, summary: r.summary, needs_restart: hard, errors: r.errors || [] });
     }
 
     async _restoreSessions() {
@@ -688,11 +744,17 @@ class App {
 
     /** Refetch the work-items snapshot and re-render the sidebar/tabs. Call after mutations. */
     async refreshWorkItems() {
+        let closedBehindUs = [];
         try {
             const next = await window.pywebview.api.list_work_items();
             // Avoid rebuilding the sidebar/tab DOM on every polling tick when the snapshot
             // did not change. This keeps drag state and active UI interactions stable.
             if (JSON.stringify(next) === JSON.stringify(this.workItems)) return false;
+            // Done outside the sidebar button (a Claude tab's complete_task): same effect as the
+            // button, the task's tabs close. Read before this.workItems is replaced, because the
+            // tab -> task link is resolved through the snapshot.
+            closedBehindUs = wiNewlyDoneIds(this.workItems.items, next.items)
+                .flatMap(id => this.tabsOfItem(id));
             this.workItems = next;
         } catch (e) {
             console.warn('list_work_items failed', e);
@@ -700,6 +762,7 @@ class App {
         }
         await this.sidebar.render();
         this.tabBar.render();
+        for (const id of closedBehindUs) await this.closeTerminal(id);
         return true;
     }
 
@@ -741,6 +804,16 @@ class App {
         if (!t) return;
         try { await window.pywebview.api.rename_work_item(wiId, t); } catch (e) { console.warn('rename_work_item failed', e); }
         await this.refreshWorkItems();
+    }
+
+    /** Grava a descrição de um work item (texto vazio apaga). O editor fica na sidebar. */
+    async setWorkItemDescription(wiId, text) {
+        this._isRenaming = false;
+        try {
+            await window.pywebview.api.set_work_item_description(wiId, text || '');
+        } catch (e) { console.warn('set_work_item_description failed', e); }
+        // Texto igual não muda o snapshot, e aí o refresh não redesenha: o editor tem que sair.
+        if (!(await this.refreshWorkItems())) this.sidebar.render();
     }
 
     /** pty ids das abas vivas vinculadas a uma task. */

@@ -27,6 +27,11 @@ ACTION_LINK_WORK_ITEM = "link_work_item"
 # inside that tab; this only removes the ClaudeManager-level approval.
 ACTION_SEND_OWNED_PROMPT = "send_owned_prompt"
 
+# Hermes moves a Work Item between active and waiting (aguardando), the same
+# transition the sidebar button does. Its tabs follow the item in the frontend.
+ACTION_SET_WORK_ITEM_STATE = "set_work_item_state"
+ACTION_CREATE_WORK_ITEM = "create_work_item"
+
 # Only send_prompt goes through a proposal at all now. open_session and
 # link_work_item are automatic coordination actions (see ACTION_POLICY below) —
 # they moved out of the approval path entirely, not into a lighter-weight one.
@@ -46,6 +51,8 @@ ACTION_POLICY = {
     ACTION_OPEN_SESSION: POLICY_AUTOMATIC,
     ACTION_LINK_WORK_ITEM: POLICY_AUTOMATIC,
     ACTION_SEND_OWNED_PROMPT: POLICY_AUTOMATIC,
+    ACTION_SET_WORK_ITEM_STATE: POLICY_AUTOMATIC,
+    ACTION_CREATE_WORK_ITEM: POLICY_AUTOMATIC,
     ACTION_SEND_PROMPT: POLICY_APPROVAL_REQUIRED,
 }
 

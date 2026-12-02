@@ -572,12 +572,17 @@ class PtyManager:
             })
             return result.get("execution") or accepted
 
-    def send_owned_prompt(self, session_key: str, text: str) -> bool:
+    def send_owned_prompt(self, session_key: str, text: str, submit: bool = True) -> bool:
         """Write one prompt into a Hermes-owned tab with no approval decision.
 
         Ownership, group allow-list and idempotency are the gateway's job; this
         only refuses non-conversational tabs and serializes with other writes to
         the same session. Returns whether the host accepted the PTY write.
+
+        ``submit=False`` leaves the trailing Enter out: the caller sends it as a
+        separate write. The Claude TUI reads text+\\r in one chunk as a paste, and
+        for a long prompt starting with "/" it strips the \\r as an "invisible
+        character" and waits for a manual Enter (measured 2026-11-26).
         """
         session = self.find_by_session_key(session_key)
         if session is None:
@@ -586,6 +591,8 @@ class PtyManager:
             raise PermissionError("PowerShell is not a conversational provider")
         prepared = prepare_composer_message(
             text, bracketed_paste_mode=True, provider=session.terminal_type)
+        if not submit and prepared.endswith("\r"):
+            prepared = prepared[:-1]
         with self.registry.lock_for(session_key):
             try:
                 return bool(session.write(prepared))

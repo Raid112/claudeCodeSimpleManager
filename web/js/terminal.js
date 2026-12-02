@@ -27,6 +27,14 @@ const TERMINAL_THEME = {
     brightWhite: '#ffffff',
 };
 
+function openExternalUrl(uri) {
+    if (window.pywebview && window.pywebview.api) {
+        window.pywebview.api.open_url(uri);
+    } else {
+        window.open(uri, '_blank');
+    }
+}
+
 class TerminalInstance {
     /** Audio context for notification sounds (shared across instances) */
     static _audioCtx = null;
@@ -151,18 +159,19 @@ class TerminalInstance {
             cursorStyle: 'bar',
             allowProposedApi: true,
             scrollback: 5000,
+            // OSC 8 hyperlinks (Claude Code emits these). Without this, xterm's default
+            // handler shows a confirm() and then window.open() → about:blank, which
+            // WebView2 hands to the OS ("Obter um aplicativo para abrir este 'about' link").
+            linkHandler: {
+                activate: (event, uri) => openExternalUrl(uri),
+                allowNonHttpProtocols: false,
+            },
         });
 
         // Load addons
         this.fitAddon = new FitAddon.FitAddon();
         this.term.loadAddon(this.fitAddon);
-        this.term.loadAddon(new WebLinksAddon.WebLinksAddon((event, uri) => {
-            if (window.pywebview && window.pywebview.api) {
-                window.pywebview.api.open_url(uri);
-            } else {
-                window.open(uri, '_blank');
-            }
-        }));
+        this.term.loadAddon(new WebLinksAddon.WebLinksAddon((event, uri) => openExternalUrl(uri)));
 
         // Open terminal in container
         this.term.open(container);

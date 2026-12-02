@@ -29,8 +29,10 @@
     <div class="title-bar">
         <h1>⚡ Claude Code Launcher</h1>
         <span class="titlebar-daily" id="reload-sessions-btn" title="Recarregar sessões abertas externamente">↻ reload</span>
+        <span class="titlebar-daily" id="soft-reload-btn" title="Soft reload: código Python novo do gateway/Hermes/task tools sem derrubar as abas">⚡ soft</span>
         <span class="titlebar-daily" id="daily-btn" title="Resumo do que fiz hoje/ontem (daily)">📋 daily</span>
         <span class="titlebar-daily" id="logs-btn" title="Abrir a pasta de logs da interface (fit/resize/websocket/erros)">🩺 logs</span>
+        <span class="usage-limits" id="usage-limits" hidden></span>
     </div>
 
     <!-- Main Layout -->
@@ -106,6 +108,7 @@
     <script src="js/composer.js"></script>
     <script src="js/workitems.js"></script>
     <script src="js/agent-approvals.js"></script>
+    <script src="js/usage-limits.js"></script>
     <script src="js/app.js"></script>
 </body>
 </html>

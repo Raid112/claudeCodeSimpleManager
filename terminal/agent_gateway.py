@@ -20,12 +20,14 @@ from urllib.parse import parse_qs, urlsplit
 
 from terminal.agent_contracts import (
     ACTION_LINK_WORK_ITEM, ACTION_OPEN_SESSION, ACTION_SEND_OWNED_PROMPT,
+    ACTION_SET_WORK_ITEM_STATE,
+    ACTION_CREATE_WORK_ITEM,
 )
 from terminal.input_protocol import InputProtocolError
 from terminal.agent_decisions import AuthorizationError, ConflictError
 from terminal import agent_decisions, hermes_events
 from terminal.agent_sources import SourcePoller
-from terminal.work_items import resolve_work_item_id
+from terminal.work_items import ref_label, resolve_ref, resolve_work_item_id, task_numbers
 
 
 class GatewayAuthError(RuntimeError):
@@ -76,7 +78,7 @@ class AgentGateway:
         # default: the lane stays closed until config.json names a group.
         self.auto_prompt_groups = {
             str(name) for name in (auto_prompt_groups or [])
-            if str(name) in self.configured_groups
+            if str(name) == "*" or str(name) in self.configured_groups
         }
         self.host = host
         self.port = int(port)
@@ -222,9 +224,8 @@ class AgentGateway:
                 return
             prompt_session_key = self._prompt_session_key(path.path)
             if prompt_session_key is not None and method == "POST":
-                # Approval-free lane for the remote case (nobody at the PC): only a
-                # tab Hermes opened itself, only in an allow-listed group. Every
-                # other prompt still goes host-owned through proposal + approval.
+                # Approval-free lane: Hermes may prompt any managed tab in an
+                # allow-listed group ("*" = all), whoever opened it. Emergency stop applies.
                 if not is_hermes:
                     self._send(handler, 403, {"error": "hermes_read_token_required"})
                     return
@@ -250,6 +251,24 @@ class AgentGateway:
                     self._send(handler, 503, {"error": "emergency_stop_active"})
                     return
                 self._handle_link_work_item(handler)
+                return
+            if path.path == "/v1/work-items" and method == "POST":
+                if not is_hermes:
+                    self._send(handler, 403, {"error": "hermes_read_token_required"})
+                    return
+                if self.emergency_stopped:
+                    self._send(handler, 503, {"error": "emergency_stop_active"})
+                    return
+                self._handle_create_work_item(handler)
+                return
+            if path.path == "/v1/work-items/state" and method == "POST":
+                if not is_hermes:
+                    self._send(handler, 403, {"error": "hermes_read_token_required"})
+                    return
+                if self.emergency_stopped:
+                    self._send(handler, 503, {"error": "emergency_stop_active"})
+                    return
+                self._handle_set_work_item_state(handler)
                 return
             if path.path == "/v1/proposals" and method == "POST":
                 if not is_hermes:
@@ -434,11 +453,13 @@ class AgentGateway:
             self._send(handler, 503, {"error": "session_creation_unavailable"})
 
     def _handle_owned_prompt(self, handler: BaseHTTPRequestHandler, session_key: str) -> None:
-        """``send_owned_prompt`` is automatic, scoped by ownership instead of approval.
+        """``send_owned_prompt`` is automatic: no proposal, no approval.
 
-        Gates, in order: identifier shape, the tab exists, Hermes opened it (journal
-        has its ``open_session``), its group is in ``auto_prompt_groups``. Idempotent
-        per ``request_id`` like the other automatic routes. The journal write runs
+        Gates, in order: identifier shape, the tab exists, its group is in
+        ``auto_prompt_groups`` ("*" = every group; empty = lane closed). Who opened
+        the tab is not checked (Caio, 2026-11-24). The PtyManager still refuses
+        PowerShell tabs. Idempotent per ``request_id`` like the other
+        automatic routes. The journal write runs
         after the PTY write, so a journal failure is reported as 503 with
         ``written: true`` and the caller must not retry with a new request_id.
         """
@@ -469,17 +490,25 @@ class AgentGateway:
                 if session is None:
                     self._send(handler, 404, {"error": "session_not_found"})
                     return
-                if getattr(session, "group_name", None) not in self.auto_prompt_groups:
+                # Opt-in, closed by default: auto_prompt_groups lists the groups
+                # Hermes may prompt; "*" opens every group. Ownership is not checked.
+                if ("*" not in self.auto_prompt_groups
+                        and getattr(session, "group_name", None) not in self.auto_prompt_groups):
                     self._send(handler, 403, {"error": "group_not_enabled_for_auto_prompt"})
                     return
-                if not agent_decisions.hermes_opened_session(session_key):
-                    self._send(handler, 403, {"error": "session_not_opened_by_hermes"})
-                    return
                 try:
-                    written = self.pty_manager.send_owned_prompt(session_key, text)
+                    try:
+                        # Text first, Enter as its own write (_nudge_submit): see
+                        # PtyManager.send_owned_prompt. TypeError = a pty_manager
+                        # loaded before `submit` existed (soft reload, no restart).
+                        written = self.pty_manager.send_owned_prompt(session_key, text, submit=False)
+                    except TypeError:
+                        written = self.pty_manager.send_owned_prompt(session_key, text)
                 except InputProtocolError as exc:
                     self._send(handler, 400, {"error": f"input_protocol: {exc}"})
                     return
+                if written:
+                    self._nudge_submit(session_key)
                 public = {
                     "session_key": session_key,
                     "state": "SENT" if written else "UNKNOWN",
@@ -499,6 +528,31 @@ class AgentGateway:
             self._send(handler, 403, {"error": str(exc)})
         except Exception:
             self._send(handler, 503, {"error": "owned_prompt_unavailable"})
+
+    SUBMIT_NUDGE_DELAY_S = 0.4
+
+    def _nudge_submit(self, session_key: str) -> None:
+        """The Enter that submits the prompt, as its own write after a pause.
+
+        The text goes without its \\r (submit=False): in one chunk the Claude TUI
+        reads it as a paste, and a long prompt starting with "/" had the \\r stripped
+        as an "invisible character" and waited for a manual Enter, even with this
+        Enter following (0 of 7 /pr-review and /dev-workflow prompts submitted on
+        2026-11-26; text then a separate Enter: 2 of 2). On an empty composer an
+        Enter does nothing. Lives here, not in pty_manager, so it ships by soft reload.
+        """
+        time.sleep(self.SUBMIT_NUDGE_DELAY_S)
+        session = self.pty_manager.find_by_session_key(session_key)
+        write = getattr(session, "write", None)
+        if write is None:
+            return
+        registry = getattr(self.pty_manager, "registry", None)
+        lock = registry.lock_for(session_key) if registry is not None else contextlib.nullcontext()
+        try:
+            with lock:
+                write("\r")
+        except Exception:
+            pass
 
     def _handle_link_work_item(self, handler: BaseHTTPRequestHandler) -> None:
         """``link_work_item`` is automatic: no proposal, no approval.
@@ -591,6 +645,148 @@ class AgentGateway:
         except Exception:
             self._send(handler, 503, {"error": "link_unavailable"})
 
+    def _handle_create_work_item(self, handler: BaseHTTPRequestHandler) -> None:
+        """``create_work_item`` is automatic: a manual task in the sidebar, like
+        the tab-side ``create_task``. An open item with the same title is returned
+        instead of a twin (``work_items.new_item_once``), so a PR that changes
+        again reuses its review task. Idempotent per ``request_id``.
+        """
+        payload = self._read_json_body(handler)
+        if payload is None:
+            return
+        if not {"request_id", "title"} <= set(payload) <= {"request_id", "title", "description"}:
+            self._send(handler, 400, {"error": "create_work_item_contract"})
+            return
+        request_id, title = payload.get("request_id"), payload.get("title")
+        description = payload.get("description")
+        identifier = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
+        if not isinstance(request_id, str) or not identifier.fullmatch(request_id):
+            self._send(handler, 400, {"error": "invalid_identifier"})
+            return
+        if not isinstance(title, str) or not title.strip() or len(title) > 200:
+            self._send(handler, 400, {"error": "invalid_title"})
+            return
+        if description is not None and (not isinstance(description, str) or len(description) > 4000):
+            self._send(handler, 400, {"error": "invalid_description"})
+            return
+        title = " ".join(title.split())
+        try:
+            with self._execution_lock(request_id):
+                existing = agent_decisions.find_automatic_action(request_id)
+                if existing is not None:
+                    if existing.get("action_type") != ACTION_CREATE_WORK_ITEM:
+                        raise ConflictError("request_id is already bound to a different automatic action")
+                    self._send(handler, 201, {"work_item": existing.get("result")})
+                    return
+                try:
+                    item, created = self.work_item_store.new_item_once(
+                        "manual", title, description=description, created_by={"kind": "hermes"})
+                except Exception:
+                    self._send(handler, 503, {"error": "work_items_unavailable"})
+                    return
+                public = {"work_item_id": item.get("id"), "title": item.get("title"),
+                          "workflow_state": item.get("workflow_state") or "active",
+                          "created": bool(created)}
+                try:
+                    agent_decisions.record_automatic_action(ACTION_CREATE_WORK_ITEM, request_id, public)
+                except AuthorizationError:
+                    self._send(handler, 503, {"error": "emergency_stop_active"})
+                    return
+                except Exception:
+                    self._send(handler, 503, {"error": "create_work_item_journal_unavailable"})
+                    return
+                self._send(handler, 201, {"work_item": public})
+        except ConflictError as exc:
+            self._send(handler, 409, {"error": str(exc)})
+        except Exception:
+            self._send(handler, 503, {"error": "create_work_item_unavailable"})
+
+    def _handle_set_work_item_state(self, handler: BaseHTTPRequestHandler) -> None:
+        """``set_work_item_state`` is automatic: active, waiting (aguardando) or done.
+
+        Same transitions as the sidebar buttons (``work_items.set_waiting``,
+        ``complete_item``, ``reopen_item``): a parked item's tabs stay alive and the
+        frontend moves them in or out of the tab bar on its next work-item
+        refresh; a completed item's tabs are closed by the frontend on that same
+        refresh (web/js/app.js, as when the button is clicked). `done` on a done
+        item is a no-op; `active` on a done item reopens it; `waiting` on a done
+        item is refused. `work_item_id` is the wi_ id or a short number ("CM-4",
+        "4"), resolved here and journaled as the id, so a replay cannot land on
+        another task after the numbers shift. Idempotent per ``request_id``.
+        """
+        payload = self._read_json_body(handler)
+        if payload is None:
+            return
+        required = {"request_id", "work_item_id", "state"}
+        if set(payload) != required or not all(isinstance(payload[key], str) for key in required):
+            self._send(handler, 400, {"error": "work_item_state_contract"})
+            return
+        request_id, work_item_id, state = payload["request_id"], payload["work_item_id"], payload["state"]
+        identifier = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
+        if not identifier.fullmatch(request_id) or not identifier.fullmatch(work_item_id):
+            self._send(handler, 400, {"error": "invalid_identifier"})
+            return
+        if state not in ("active", "waiting", "done"):
+            self._send(handler, 400, {"error": "invalid_state"})
+            return
+        try:
+            with self._execution_lock(request_id):
+                existing = agent_decisions.find_automatic_action(request_id)
+                if existing is not None:
+                    if existing.get("action_type") != ACTION_SET_WORK_ITEM_STATE:
+                        raise ConflictError("request_id is already bound to a different automatic action")
+                    self._send(handler, 201, {"work_item": existing.get("result")})
+                    return
+                try:
+                    store = self.work_item_store.load_store()
+                except Exception:
+                    self._send(handler, 503, {"error": "work_items_unavailable"})
+                    return
+                items = store.get("items", []) if isinstance(store, dict) else []
+                item = resolve_ref(items, work_item_id)
+                if item is None:
+                    self._send(handler, 404, {"error": "work_item_not_found"})
+                    return
+                work_item_id = item["id"]
+                if item.get("done") and state == "waiting":
+                    self._send(handler, 409, {"error": "work_item_done"})
+                    return
+                try:
+                    if state == "done":
+                        if not item.get("done"):
+                            self.work_item_store.complete_item(work_item_id)
+                        workflow_state = "done"
+                    elif item.get("done"):
+                        updated = self.work_item_store.reopen_item(work_item_id)
+                        workflow_state = (updated or {}).get("workflow_state", "active")
+                    else:
+                        updated = self.work_item_store.set_waiting(work_item_id, state == "waiting")
+                        workflow_state = (updated or {}).get("workflow_state", state)
+                except Exception:
+                    self._send(handler, 503, {"error": "work_item_state_unavailable"})
+                    return
+                public = {"work_item_id": work_item_id, "title": item.get("title"),
+                          "workflow_state": workflow_state}
+                try:
+                    number = task_numbers(self.work_item_store.load_store().get("items", [])).get(work_item_id)
+                except Exception:
+                    number = None
+                if number is not None:
+                    public["number"], public["ref"] = number, ref_label(number)
+                try:
+                    agent_decisions.record_automatic_action(ACTION_SET_WORK_ITEM_STATE, request_id, public)
+                except AuthorizationError:
+                    self._send(handler, 503, {"error": "emergency_stop_active"})
+                    return
+                except Exception:
+                    self._send(handler, 503, {"error": "work_item_state_journal_unavailable"})
+                    return
+                self._send(handler, 201, {"work_item": public})
+        except ConflictError as exc:
+            self._send(handler, 409, {"error": str(exc)})
+        except Exception:
+            self._send(handler, 503, {"error": "work_item_state_unavailable"})
+
     @staticmethod
     def _bearer(handler: BaseHTTPRequestHandler) -> str | None:
         value = handler.headers.get("Authorization")
@@ -623,7 +819,20 @@ class AgentGateway:
                 return 404, {"error": "decision_not_found"}
             return 200, {"decision": self._redact_decision(decision)}
         if path == "/v1/work-items":
-            return 200, {"items": self._work_items()}
+            # Open items only unless ?all=1: done items made this answer ~100k chars.
+            include_done = (query.get("all") or ["0"])[0] in {"1", "true"}
+            return 200, {"items": self._work_items(include_done)}
+        if path.startswith("/v1/sessions/") and path.endswith("/last-answer"):
+            key = path[len("/v1/sessions/"):-len("/last-answer")]
+            return self._last_answer(key)
+        if path == "/v1/jira/mine":
+            mine = getattr(self.jira_adapter, "list_my_open_issues", None)
+            if mine is None:
+                return 503, {"error": "source_unavailable"}
+            try:
+                return 200, {"results": mine(50)}
+            except Exception:
+                return 503, {"error": "source_unavailable"}
         if path == "/v1/work-overview":
             try:
                 return 200, self.work_item_store.work_overview(2)
@@ -827,16 +1036,175 @@ class AgentGateway:
             sessions = self.pty_manager.get_all_sessions()
         except Exception:
             return []
-        return [{
-            "session_key": item.get("session_key"),
-            "group_name": item.get("group_name"),
-            "terminal_type": item.get("terminal_type"),
-            "is_alive": bool(item.get("is_alive")),
-            "state": item.get("state"),
-            "state_ts": item.get("state_ts"),
-        } for item in sessions if item.get("session_key")]
+        try:
+            store = self.work_item_store.load_store()
+        except Exception:
+            store = {}
+        links = store.get("session_links", {}) if isinstance(store, dict) else {}
+        items = {it.get("id"): it for it in (store.get("items", []) if isinstance(store, dict) else [])
+                 if isinstance(it, dict)}
 
-    def _work_items(self) -> list[dict]:
+        def task_of(item):
+            # Same key order as app.js sessionLinkKeyOf: provider id first, then session_key.
+            for key in (item.get("claude_session_id"), item.get("agent_session_id"), item.get("session_key")):
+                entry = links.get(key) if key else None
+                if isinstance(entry, dict) and entry.get("wi_id") in items:
+                    wi = items[entry["wi_id"]]
+                    # The tab has no state of its own: it follows its task.
+                    state = "done" if wi.get("done") else (wi.get("workflow_state") or "active")
+                    return wi.get("id"), state, wi.get("title")
+            return None, None, None
+
+        out = []
+        for item in sessions:
+            if not item.get("session_key"):
+                continue
+            wi_id, wi_state, wi_title = task_of(item)
+            out.append({
+                "session_key": item.get("session_key"),
+                "group_name": item.get("group_name"),
+                "terminal_type": item.get("terminal_type"),
+                "is_alive": bool(item.get("is_alive")),
+                "state": item.get("state"),
+                "state_ts": item.get("state_ts"),
+                # "alive" = the mod said hello: claude booted and takes input. A
+                # prompt sent before that (a tab opened seconds ago) can be lost.
+                "mod_state": item.get("mod_state"),
+                "work_item_id": wi_id,
+                "work_item_title": wi_title,
+                "workflow_state": wi_state,
+            })
+        return out
+
+    def _last_answer(self, session_key: str) -> tuple[int, dict]:
+        """The tab's last assistant text, read from its Claude Code transcript.
+
+        The kanban card only says a tab finished; this is how Hermes reads what it
+        said without a mod change. Text blocks only (no tool calls), main loop only
+        (no subagent sidechains), capped at 6000 chars from the end.
+        """
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}", session_key or ""):
+            return 400, {"error": "invalid_identifier"}
+        session = self.pty_manager.find_by_session_key(session_key)
+        if session is None:
+            return 404, {"error": "session_not_found"}
+        if getattr(session, "terminal_type", None) != "claude":
+            return 400, {"error": "not_a_claude_tab"}
+        csid = getattr(session, "claude_session_id", None)
+        if not csid or not re.fullmatch(r"[A-Za-z0-9-]{8,64}", csid):
+            return 404, {"error": "transcript_not_found"}
+        root = Path(getattr(self, "transcripts_root", None) or (Path.home() / ".claude" / "projects"))
+        try:
+            matches = sorted(root.glob(f"*/{csid}.jsonl"), key=lambda p: p.stat().st_mtime)
+        except OSError:
+            matches = []
+        if not matches:
+            return 404, {"error": "transcript_not_found"}
+        try:
+            with open(matches[-1], "rb") as handle:
+                handle.seek(0, 2)
+                size = handle.tell()
+                handle.seek(max(0, size - 4 * 1024 * 1024))
+                lines = handle.read().decode("utf-8", errors="replace").splitlines()
+        except OSError:
+            return 503, {"error": "transcript_unreadable"}
+        entries = []
+        for line in lines:
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(entry, dict) and not entry.get("isSidechain"):
+                entries.append(entry)
+        prompts = self._recent_prompts(entries, session_key)
+        for entry in reversed(entries):
+            if entry.get("type") != "assistant":
+                continue
+            content = (entry.get("message") or {}).get("content")
+            if not isinstance(content, list):
+                continue
+            text = "\n".join(block.get("text", "") for block in content
+                             if isinstance(block, dict) and block.get("type") == "text").strip()
+            if text:
+                return 200, {"session_key": session_key, "ts": entry.get("timestamp"),
+                             "answer": text[-6000:], "truncated": len(text) > 6000,
+                             "prompts": prompts}
+        if prompts:
+            return 200, {"session_key": session_key, "ts": None, "answer": "",
+                         "truncated": False, "prompts": prompts}
+        return 404, {"error": "no_answer_yet"}
+
+    PROMPTS_MAX = 5
+    PROMPT_TEXT_MAX = 1500
+    # A transcript prompt this close after a send_owned_prompt journal entry is
+    # Hermes's own write; anything else typed in the tab is Caio's.
+    OWNED_PROMPT_WINDOW_S = (-3.0, 45.0)
+
+    @staticmethod
+    def _prompt_text(entry: dict) -> str | None:
+        """The human-typed text of a main-loop user entry, or None for tool
+        results, meta/system injections and command output."""
+        if entry.get("type") != "user" or entry.get("isMeta"):
+            return None
+        content = (entry.get("message") or {}).get("content")
+        if isinstance(content, list):
+            if any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content):
+                return None
+            content = "\n".join(b.get("text", "") for b in content
+                                if isinstance(b, dict) and b.get("type") == "text")
+        if not isinstance(content, str):
+            return None
+        text = content.strip()
+        command = re.search(r"<command-name>([^<]*)</command-name>", text)
+        if command:
+            args = re.search(r"<command-args>([^<]*)</command-args>", text)
+            return (command.group(1).strip() + " " + (args.group(1).strip() if args else "")).strip()
+        if not text or text.startswith(("<local-command", "<system-reminder>", "<task-notification",
+                                        "Caveat:", "[Request interrupted")):
+            return None
+        return text
+
+    def _owned_prompt_times(self, session_key: str) -> list[float]:
+        try:
+            events = agent_decisions.read_audit_events()
+        except Exception:
+            return []
+        out = []
+        for ev in events:
+            payload = ev.get("payload") if isinstance(ev, dict) else None
+            if (ev.get("kind") != "automatic_action" or not isinstance(payload, dict)
+                    or payload.get("action_type") != ACTION_SEND_OWNED_PROMPT
+                    or (payload.get("result") or {}).get("session_key") != session_key):
+                continue
+            ts = hermes_events._parse_iso(ev.get("ts"))
+            if ts is not None:
+                out.append(ts)
+        return out
+
+    def _recent_prompts(self, entries: list[dict], session_key: str) -> list[dict]:
+        """Last user prompts of the tab, oldest first, each tagged by who wrote it:
+        `hermes` (send_owned_prompt) or `caio` (typed in the launcher)."""
+        found = []
+        for entry in reversed(entries):
+            text = self._prompt_text(entry)
+            if text is None:
+                continue
+            found.append((entry.get("timestamp"), text))
+            if len(found) >= self.PROMPTS_MAX:
+                break
+        if not found:
+            return []
+        owned = self._owned_prompt_times(session_key)
+        low, high = self.OWNED_PROMPT_WINDOW_S
+        out = []
+        for ts, text in reversed(found):
+            epoch = hermes_events._parse_iso(ts)
+            mine = epoch is not None and any(low <= epoch - t <= high for t in owned)
+            out.append({"ts": ts, "by": "hermes" if mine else "caio",
+                        "text": text[-self.PROMPT_TEXT_MAX:]})
+        return out
+
+    def _work_items(self, include_done: bool = False) -> list[dict]:
         try:
             store = self.work_item_store.load_store()
         except Exception:
@@ -846,8 +1214,21 @@ class AgentGateway:
             "duedate_has_time", "person", "sort_order", "done", "workflow_state",
             "waiting_since", "woke_at", "woke_by", "created_at", "closed_at",
         }
-        return [{key: value for key, value in item.items() if key in allowed}
-                for item in store.get("items", []) if isinstance(item, dict)]
+        numbers = task_numbers([it for it in store.get("items", []) if isinstance(it, dict)])
+        out = []
+        for item in store.get("items", []):
+            if not isinstance(item, dict) or item.get("merged_into"):
+                continue
+            if item.get("done") and not include_done:
+                continue
+            view = {key: value for key, value in item.items() if key in allowed}
+            if item.get("id") in numbers:
+                view["number"], view["ref"] = numbers[item["id"]], ref_label(numbers[item["id"]])
+            description = item.get("description")
+            if isinstance(description, str) and description:
+                view["description"] = description[:300]
+            out.append(view)
+        return out
 
     def _send(self, handler: BaseHTTPRequestHandler, status: int, body: dict) -> None:
         try:

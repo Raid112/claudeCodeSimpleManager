@@ -93,6 +93,23 @@ class FakeWorkItems:
     def link(self, link_key, work_item_id, group_name=None, path=None):
         self.links.append((link_key, work_item_id, group_name, path))
 
+    def new_item_once(self, source, title, **fields):
+        self.created = getattr(self, "created", []) + [(source, title, fields)]
+        if title.casefold() == "untrusted <script>alert(1)</script>".casefold():
+            return self.load_store()["items"][0], False
+        return {"id": "wi_new", "title": title, "workflow_state": "active"}, True
+
+    def set_waiting(self, wi_id, waiting=True):
+        self.states = getattr(self, "states", []) + [(wi_id, waiting)]
+        return {"id": wi_id, "workflow_state": "waiting" if waiting else "active"}
+
+    def complete_item(self, wi_id):
+        self.completed = getattr(self, "completed", []) + [wi_id]
+
+    def reopen_item(self, wi_id):
+        self.reopened = getattr(self, "reopened", []) + [wi_id]
+        return {"id": wi_id, "workflow_state": "active", "done": False}
+
     def read_events(self, since=None, until=None):
         return [e for e in self.events
                 if (since is None or e.get("ts", 0) >= since)
@@ -102,6 +119,9 @@ class FakeWorkItems:
 class FakeJira:
     def search_issues(self, query, max_results=25):
         return [{"external_key": "DS-1", "title": query, "status": "Open"}]
+
+    def list_my_open_issues(self, max_results=50):
+        return [{"external_key": "DS-2", "title": "mine", "status": "In Progress"}]
 
 
 class FakeTeams:
@@ -252,39 +272,38 @@ def _record_hermes_open(session_key="session-public-1"):
 
 
 def test_prompt_route_stays_closed_without_allow_listed_group():
-    # Default config: no auto_prompt_groups -> the lane is closed even for a
-    # Hermes-opened tab, and the old approval contract is not accepted here.
+    # Default config: no auto_prompt_groups -> the lane is closed, and the old
+    # approval contract is not accepted here.
     gateway = make_gateway(groups=[{"name": "Project", "path": "C:/x"}])
     gateway.start()
     try:
         _record_hermes_open()
         status, health = request(gateway, "GET", "/v1/health", HERMES_OLD)
         assert health["read_only"] is True and health["auto_prompt_groups"] == []
-        status, response = request(gateway, "POST", PROMPT_PATH, HERMES_OLD,
-                                   {"request_id": "r-1", "text": "oi"})
-        assert status == 403 and response["error"] == "group_not_enabled_for_auto_prompt"
         status, response = request(gateway, "POST", PROMPT_PATH, HERMES_OLD, {
             "decision_id": "d", "proposal_hash": "h", "request_id": "r-2", "text": "oi"})
         assert status == 400 and response["error"] == "owned_prompt_contract"
+        assert gateway.pty_manager.owned_prompts == []
+        status, response = request(gateway, "POST", PROMPT_PATH, HERMES_OLD,
+                                   {"request_id": "r-1", "text": "oi"})
+        assert status == 403 and response["error"] == "group_not_enabled_for_auto_prompt"
         assert gateway.pty_manager.owned_prompts == []
         assert request(gateway, "DELETE", "/v1/sessions/session-public-1", HERMES_OLD)[0] == 403
     finally:
         gateway.stop()
 
 
-def test_owned_prompt_requires_hermes_opened_tab_and_is_idempotent():
+def test_owned_prompt_reaches_user_opened_tab_and_is_idempotent():
     gateway = make_gateway(groups=[{"name": "Project", "path": "C:/x"}],
                            auto_prompt_groups=["Project", "not-configured"])
     gateway.start()
     try:
         assert gateway.auto_prompt_groups == {"Project"}
-        # Tab the user opened by hand: no open_session in the journal.
+        # Tab the user opened by hand (no open_session in the journal) is reachable.
         status, response = request(gateway, "POST", PROMPT_PATH, HERMES_OLD,
                                    {"request_id": "r-1", "text": "oi"})
-        assert status == 403 and response["error"] == "session_not_opened_by_hermes"
-        assert gateway.pty_manager.owned_prompts == []
-
-        _record_hermes_open()
+        assert status == 201 and response["prompt"]["state"] == "SENT"
+        gateway.pty_manager.owned_prompts.clear()
         assert request(gateway, "POST", PROMPT_PATH, OPERATOR,
                        {"request_id": "r-2", "text": "oi"})[0] == 403
         status, response = request(gateway, "POST", PROMPT_PATH, HERMES_OLD,
@@ -308,6 +327,224 @@ def test_owned_prompt_requires_hermes_opened_tab_and_is_idempotent():
         status, health = request(gateway, "GET", "/v1/health", HERMES_OLD)
         assert health["read_only"] is False and health["auto_prompt_groups"] == ["Project"]
     finally:
+        gateway.stop()
+
+
+def test_wildcard_group_opens_every_group():
+    gateway = make_gateway(groups=[{"name": "Project", "path": "C:/x"}], auto_prompt_groups=["*"])
+    gateway.start()
+    try:
+        status, response = request(gateway, "POST", PROMPT_PATH, HERMES_OLD,
+                                   {"request_id": "w-1", "text": "oi"})
+        assert status == 201 and response["prompt"]["state"] == "SENT"
+    finally:
+        gateway.stop()
+
+
+def test_sessions_carry_their_task_state():
+    gateway = make_gateway()
+    gateway.start()
+    try:
+        status, body = request(gateway, "GET", "/v1/sessions", HERMES_OLD)
+        assert status == 200
+        flat = json.dumps(body)
+        assert '"work_item_id": "wi_1"' in flat and '"workflow_state": "active"' in flat, flat
+    finally:
+        gateway.stop()
+
+
+def test_set_work_item_state_is_automatic_and_idempotent():
+    gateway = make_gateway()
+    gateway.start()
+    try:
+        path = "/v1/work-items/state"
+        assert request(gateway, "POST", path, OPERATOR,
+                       {"request_id": "s-1", "work_item_id": "wi_1", "state": "waiting"})[0] == 403
+        assert request(gateway, "POST", path, HERMES_OLD,
+                       {"request_id": "s-1", "work_item_id": "wi_1", "state": "parked"})[0] == 400
+        assert request(gateway, "POST", path, HERMES_OLD,
+                       {"request_id": "s-1", "work_item_id": "nope", "state": "waiting"})[0] == 404
+        status, body = request(gateway, "POST", path, HERMES_OLD,
+                               {"request_id": "s-2", "work_item_id": "wi_1", "state": "waiting"})
+        assert status == 201 and body["work_item"]["workflow_state"] == "waiting"
+        again = request(gateway, "POST", path, HERMES_OLD,
+                        {"request_id": "s-2", "work_item_id": "wi_1", "state": "waiting"})
+        assert again[0] == 201 and gateway.work_item_store.states == [("wi_1", True)]
+        assert gateway.set_emergency_stop(OPERATOR) is True
+        assert request(gateway, "POST", path, HERMES_OLD,
+                       {"request_id": "s-3", "work_item_id": "wi_1", "state": "active"})[0] == 503
+    finally:
+        gateway.stop()
+
+
+def test_set_work_item_state_done_reopen_and_short_refs():
+    gateway = make_gateway()
+    gateway.start()
+    try:
+        store = gateway.work_item_store
+        base = store.load_store
+
+        def with_more():
+            data = base()
+            data["items"][0]["sort_order"] = 1000.0
+            data["items"].append({"id": "wi_2", "title": "second", "done": False, "workflow_state": "waiting",
+                                  "sort_order": 500.0})
+            data["items"].append({"id": "wi_old", "title": "closed", "done": True, "workflow_state": "active",
+                                  "sort_order": 10.0})
+            return data
+
+        store.load_store = with_more
+        path = "/v1/work-items/state"
+        status, body = request(gateway, "GET", "/v1/work-items", HERMES_OLD)
+        listed = {i["id"]: i for i in body["items"]}
+        assert listed["wi_1"]["number"] == 1 and listed["wi_1"]["ref"] == "CM-1", listed
+        assert listed["wi_2"]["number"] == 2 and listed["wi_2"]["ref"] == "CM-2", listed
+        status, body = request(gateway, "GET", "/v1/work-items?all=1", HERMES_OLD)
+        assert "number" not in {i["id"]: i for i in body["items"]}["wi_old"]
+        # done, addressed by number: resolved to the id, journaled, idempotent per request_id
+        status, body = request(gateway, "POST", path, HERMES_OLD,
+                               {"request_id": "d-1", "work_item_id": "CM-2", "state": "done"})
+        assert status == 201 and body["work_item"]["work_item_id"] == "wi_2", body
+        assert body["work_item"]["workflow_state"] == "done" and body["work_item"]["title"] == "second", body
+        assert store.completed == ["wi_2"]
+        again = request(gateway, "POST", path, HERMES_OLD,
+                        {"request_id": "d-1", "work_item_id": "CM-2", "state": "done"})
+        assert again[0] == 201 and store.completed == ["wi_2"] and again[1] == body
+        # a bare number works, and the same done twice under a new request_id does not re-complete
+        status, body = request(gateway, "POST", path, HERMES_OLD,
+                               {"request_id": "d-2", "work_item_id": "1", "state": "done"})
+        assert status == 201 and store.completed == ["wi_2", "wi_1"]
+        status, body = request(gateway, "POST", path, HERMES_OLD,
+                               {"request_id": "d-3", "work_item_id": "wi_old", "state": "done"})
+        assert status == 201 and store.completed == ["wi_2", "wi_1"], store.completed
+        # waiting on a done item stays refused; active on a done item reopens it (by id: done has no number)
+        assert request(gateway, "POST", path, HERMES_OLD,
+                       {"request_id": "d-4", "work_item_id": "wi_old", "state": "waiting"})[0] == 409
+        status, body = request(gateway, "POST", path, HERMES_OLD,
+                               {"request_id": "d-5", "work_item_id": "wi_old", "state": "active"})
+        assert status == 201 and store.reopened == ["wi_old"] and body["work_item"]["workflow_state"] == "active"
+        assert request(gateway, "POST", path, HERMES_OLD,
+                       {"request_id": "d-6", "work_item_id": "CM-9", "state": "done"})[0] == 404
+        assert gateway.set_emergency_stop(OPERATOR) is True
+        assert request(gateway, "POST", path, HERMES_OLD,
+                       {"request_id": "d-7", "work_item_id": "wi_1", "state": "done"})[0] == 503
+        store.load_store = base
+    finally:
+        gateway.stop()
+
+
+def test_create_work_item_is_automatic_deduped_and_idempotent():
+    gateway = make_gateway()
+    gateway.start()
+    try:
+        path = "/v1/work-items"
+        assert request(gateway, "POST", path, OPERATOR, {"request_id": "c-1", "title": "x"})[0] == 403
+        assert request(gateway, "POST", path, HERMES_OLD, {"request_id": "c-1"})[0] == 400
+        assert request(gateway, "POST", path, HERMES_OLD, {"request_id": "c-1", "title": "  "})[0] == 400
+        assert request(gateway, "POST", path, HERMES_OLD,
+                       {"request_id": "c-1", "title": "x", "extra": 1})[0] == 400
+        status, body = request(gateway, "POST", path, HERMES_OLD,
+                               {"request_id": "c-2", "title": " PR  billing#1 ", "description": "d"})
+        assert status == 201 and body["work_item"] == {
+            "work_item_id": "wi_new", "title": "PR billing#1", "workflow_state": "active", "created": True}
+        again = request(gateway, "POST", path, HERMES_OLD, {"request_id": "c-2", "title": "PR billing#1"})
+        assert again[0] == 201 and len(gateway.work_item_store.created) == 1
+        assert gateway.work_item_store.created[0][2] == {"description": "d", "created_by": {"kind": "hermes"}}
+        status, body = request(gateway, "POST", path, HERMES_OLD,
+                               {"request_id": "c-3", "title": "untrusted <script>alert(1)</script>"})
+        assert status == 201 and body["work_item"]["created"] is False and body["work_item"]["work_item_id"] == "wi_1"
+        assert gateway.set_emergency_stop(OPERATOR) is True
+        assert request(gateway, "POST", path, HERMES_OLD, {"request_id": "c-4", "title": "y"})[0] == 503
+    finally:
+        gateway.stop()
+
+
+def test_jira_mine_and_open_only_work_items_and_session_titles():
+    gateway = make_gateway()
+    gateway.start()
+    try:
+        status, body = request(gateway, "GET", "/v1/jira/mine", HERMES_OLD)
+        assert status == 200 and body["results"][0]["external_key"] == "DS-2"
+        store = gateway.work_item_store
+        base = store.load_store
+
+        def with_done():
+            data = base()
+            data["items"].append({"id": "wi_done", "title": "old", "done": True, "description": "z" * 900})
+            data["items"][0]["description"] = "y" * 900
+            return data
+
+        store.load_store = with_done
+        status, body = request(gateway, "GET", "/v1/work-items", HERMES_OLD)
+        assert status == 200 and [i["id"] for i in body["items"]] == ["wi_1"]
+        assert len(body["items"][0]["description"]) == 300
+        status, body = request(gateway, "GET", "/v1/work-items?all=1", HERMES_OLD)
+        assert [i["id"] for i in body["items"]] == ["wi_1", "wi_done"]
+        store.load_store = base
+        status, body = request(gateway, "GET", "/v1/sessions", HERMES_OLD)
+        linked = [s for s in body["sessions"] if s.get("work_item_id") == "wi_1"]
+        assert linked and linked[0]["work_item_title"].startswith("untrusted")
+    finally:
+        gateway.stop()
+
+
+def test_last_answer_reads_the_tab_transcript():
+    import tempfile
+    gateway = make_gateway()
+    root = Path(tempfile.mkdtemp())
+    (root / "proj").mkdir()
+    lines = [
+        {"type": "user", "message": {"content": "faz X"}},
+        {"type": "assistant", "message": {"content": [{"type": "text", "text": "resposta final"}]}, "timestamp": "t1"},
+        {"type": "assistant", "isSidechain": True, "message": {"content": [{"type": "text", "text": "subagente"}]}},
+        {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Bash"}]}},
+    ]
+    (root / "proj" / "private-provider-id.jsonl").write_text(
+        "\n".join(json.dumps(x) for x in lines) + "\nnot json\n", encoding="utf-8")
+    gateway.transcripts_root = root
+    gateway.start()
+    try:
+        status, body = request(gateway, "GET", "/v1/sessions/session-public-1/last-answer", HERMES_OLD)
+        assert status == 200 and body["answer"] == "resposta final" and body["ts"] == "t1", body
+        assert body["prompts"] == [{"ts": None, "by": "caio", "text": "faz X"}], body
+        assert request(gateway, "GET", "/v1/sessions/nope/last-answer", HERMES_OLD)[0] == 404
+        assert request(gateway, "GET", "/v1/sessions/session-public-1/last-answer", OPERATOR)[0] == 403
+    finally:
+        gateway.stop()
+
+
+def test_last_answer_tags_who_wrote_each_prompt():
+    import tempfile
+    from datetime import datetime, timedelta, timezone
+    gateway = make_gateway()
+    root = Path(tempfile.mkdtemp())
+    (root / "proj").mkdir()
+    t0 = datetime(2026, 11, 26, 12, 0, tzinfo=timezone.utc)
+    iso = lambda d: d.isoformat().replace("+00:00", "Z")
+    lines = [
+        {"type": "user", "message": {"content": "prompt do hermes"}, "timestamp": iso(t0 + timedelta(seconds=2))},
+        {"type": "user", "message": {"content": [{"type": "tool_result", "content": "x"}]}, "timestamp": iso(t0)},
+        {"type": "user", "isMeta": True, "message": {"content": "meta"}, "timestamp": iso(t0)},
+        {"type": "user", "message": {"content": "<command-name>/compact</command-name><command-args></command-args>"},
+         "timestamp": iso(t0 + timedelta(minutes=5))},
+        {"type": "user", "message": {"content": "<local-command-stdout>ok</local-command-stdout>"}, "timestamp": iso(t0)},
+        {"type": "user", "message": {"content": "digitei na aba"}, "timestamp": iso(t0 + timedelta(minutes=6))},
+        {"type": "assistant", "message": {"content": [{"type": "text", "text": "ok"}]}, "timestamp": iso(t0 + timedelta(minutes=7))},
+    ]
+    (root / "proj" / "private-provider-id.jsonl").write_text(
+        "\n".join(json.dumps(x) for x in lines) + "\n", encoding="utf-8")
+    gateway.transcripts_root = root
+    original = agent_decisions.read_audit_events
+    agent_decisions.read_audit_events = lambda: [{"kind": "automatic_action", "ts": t0.isoformat(), "payload": {
+        "action_type": "send_owned_prompt", "result": {"session_key": "session-public-1"}}}]
+    gateway.start()
+    try:
+        status, body = request(gateway, "GET", "/v1/sessions/session-public-1/last-answer", HERMES_OLD)
+        assert status == 200, body
+        assert [(p["by"], p["text"]) for p in body["prompts"]] == [
+            ("hermes", "prompt do hermes"), ("caio", "/compact"), ("caio", "digitei na aba")], body
+    finally:
+        agent_decisions.read_audit_events = original
         gateway.stop()
 
 

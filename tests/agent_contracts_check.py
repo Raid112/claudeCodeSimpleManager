@@ -171,7 +171,12 @@ def test_action_policy_table_is_the_single_source_of_truth():
     assert action_policy(ACTION_SEND_PROMPT) == POLICY_APPROVAL_REQUIRED
     assert action_policy("shell") == POLICY_DENY_ALWAYS
     assert action_policy("unknown-future-action") == POLICY_DENY_ALWAYS
-    assert set(ACTION_POLICY) == {ACTION_OPEN_SESSION, ACTION_LINK_WORK_ITEM, ACTION_SEND_PROMPT}
+    from terminal.agent_contracts import (ACTION_SEND_OWNED_PROMPT, ACTION_SET_WORK_ITEM_STATE,
+                                          ACTION_CREATE_WORK_ITEM)
+    automatic = {ACTION_OPEN_SESSION, ACTION_LINK_WORK_ITEM, ACTION_SEND_OWNED_PROMPT,
+                 ACTION_SET_WORK_ITEM_STATE, ACTION_CREATE_WORK_ITEM}
+    assert all(action_policy(a) == POLICY_AUTOMATIC for a in automatic)
+    assert set(ACTION_POLICY) == automatic | {ACTION_SEND_PROMPT}
 
 
 def test_model_attestation_must_be_verified_luna():

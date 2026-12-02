@@ -434,6 +434,61 @@ def main() -> int:
               any(r.get("session_key") == "skey-part-weird"
                   for r in work_items.read_events(since=now - 60)))
 
+        # 19. descrição do item + criação que não duplica por título (base das tools que
+        # uma aba claude chama: terminal/task_tools.py).
+        d = work_items.new_item("manual", "com descrição", description="  linha 1\r\nlinha 2  ")
+        check("19 descrição normalizada", d["description"] == "linha 1\nlinha 2", repr(d.get("description")))
+        check("19 item sem descrição grava None",
+              work_items.new_item("manual", "sem descrição")["description"] is None)
+        long_one = work_items.new_item("manual", "longa", description="x" * (work_items.DESCRIPTION_MAX + 50))
+        check("19 descrição acima do limite é cortada",
+              len(long_one["description"]) == work_items.DESCRIPTION_MAX)
+        upd = work_items.set_description(d["id"], "nova")
+        stored = next(i for i in work_items.list_items() if i["id"] == d["id"])
+        check("19 set_description troca e persiste",
+              upd["description"] == "nova" and stored["description"] == "nova")
+        check("19 describe vai pro work_log",
+              any(r["kind"] == "describe" and r.get("wi") == d["id"] for r in _read_work_log()))
+        check("19 set_description vazio apaga", work_items.set_description(d["id"], "   ")["description"] is None)
+        check("19 set_description em id inexistente -> None",
+              work_items.set_description("wi_nope", "x") is None)
+        first, created = work_items.new_item_once("manual", "Tarefa Única", description="a")
+        again, created_again = work_items.new_item_once("manual", "  tarefa única ", description="b")
+        check("19 new_item_once cria na primeira", created is True)
+        check("19 new_item_once devolve o mesmo item no retry",
+              created_again is False and again["id"] == first["id"] and again["description"] == "a")
+        work_items.complete_item(first["id"])
+        _, created_after_done = work_items.new_item_once("manual", "tarefa única")
+        check("19 título de item concluído não bloqueia um novo", created_after_done is True)
+        by = work_items.new_item("manual", "feito por aba", created_by={"kind": "claude_tab", "group": "clones"})
+        check("19 created_by gravado só quando informado",
+              by["created_by"]["kind"] == "claude_tab" and "created_by" not in d)
+        code = Bridge.create_work_item.__code__
+        check("19 Bridge.create_work_item recebe description por último (app.js chama posicional)",
+              code.co_varnames[:code.co_argcount][-1] == "description")
+        check("19 Bridge expõe set_work_item_description", hasattr(Bridge, "set_work_item_description"))
+
+        # ---- 20. short task numbers (CM-n) ----
+        def _it(i, order, state="active", **kw):
+            return {"id": i, "sort_order": order, "workflow_state": state, "done": False, **kw}
+
+        pool = [_it("wi_a", 3000.0), _it("wi_w", 500.0, "waiting"), _it("wi_b", 1000.0),
+                _it("wi_d", 100.0, done=True), _it("wi_m", 50.0, merged_into="wi_a"),
+                _it("wi_w2", 900.0, "waiting")]
+        nums = work_items.task_numbers(pool)
+        check("20 active by sort_order take 1..N, waiting continue after them",
+              nums == {"wi_b": 1, "wi_a": 2, "wi_w": 3, "wi_w2": 4}, nums)
+        check("20 done and merged items have no number", "wi_d" not in nums and "wi_m" not in nums)
+        check("20 ref label", work_items.ref_label(4) == "CM-4")
+        by = lambda ref: (work_items.resolve_ref(pool, ref) or {}).get("id")
+        check("20 resolve: CM-3, cm4, 4, '4', ' CM-2 '",
+              [by("CM-3"), by("cm4"), by(4), by("4"), by(" CM-2 ")] == ["wi_w", "wi_w2", "wi_w2", "wi_w2", "wi_a"])
+        check("20 resolve: the item id still works, done items included by id",
+              by("wi_a") == "wi_a" and by("wi_d") == "wi_d")
+        check("20 resolve: no match for DS-4, CM-9, 0, CM-, True, None, a merged id",
+              [by("DS-4"), by("CM-9"), by("0"), by("CM-"), by(True), by(None), by("wi_m")] == [None] * 7)
+        check("20 numbers are per call, not stored", all("number" not in i for i in pool))
+
         print(f"\n{_passed} passed, {_failed} failed")
         return 1 if _failed else 0
     finally:

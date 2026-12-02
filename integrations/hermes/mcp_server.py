@@ -79,7 +79,11 @@ class RuntimeAttestation:
 
 
 class McpServer:
-    def __init__(self, gateway_url: str, gateway_token: str, attestation: RuntimeAttestation,
+    # Tools that only make sense inside the Hermes proposal/approval flow. A client
+    # without a Hermes attestation (Claude Code) does not see them.
+    PROPOSAL_TOOLS = frozenset({"submit_proposal", "get_decision", "get_execution_receipt", "get_replan"})
+
+    def __init__(self, gateway_url: str, gateway_token: str, attestation: RuntimeAttestation | None,
                  request_fn=None):
         parsed_gateway = urlsplit(gateway_url)
         if parsed_gateway.scheme != "http" or parsed_gateway.hostname not in {
@@ -87,7 +91,8 @@ class McpServer:
             raise ValueError("MCP adapter gateway must use an authenticated known local host")
         if not gateway_token:
             raise ValueError("gateway token is required")
-        attestation.verify()
+        if attestation is not None:
+            attestation.verify()
         self.gateway_url = gateway_url.rstrip("/")
         self.gateway_token = gateway_token
         self.attestation = attestation
@@ -122,6 +127,26 @@ class McpServer:
             "required": ["request_id", "session_key", "work_item_id"],
             "additionalProperties": False,
         }
+        state_schema = {
+            "type": "object",
+            "properties": {
+                "request_id": {"type": "string", "minLength": 1, "maxLength": 128},
+                "work_item_id": {"type": ["string", "integer"], "description": "wi_ id, or the short number as \"CM-4\" / 4 (list_work_items.ref)"},
+                "state": {"type": "string", "enum": ["active", "waiting", "done"]},
+            },
+            "required": ["request_id", "work_item_id", "state"],
+            "additionalProperties": False,
+        }
+        create_schema = {
+            "type": "object",
+            "properties": {
+                "request_id": {"type": "string", "minLength": 1, "maxLength": 128},
+                "title": {"type": "string", "minLength": 1, "maxLength": 200},
+                "description": {"type": "string", "maxLength": 4000},
+            },
+            "required": ["request_id", "title"],
+            "additionalProperties": False,
+        }
         owned_prompt_schema = {
             "type": "object",
             "properties": {
@@ -134,9 +159,13 @@ class McpServer:
         }
         return [
             {"name": "get_health", "description": "Read host gateway health", "inputSchema": {"type": "object"}},
-            {"name": "send_owned_prompt", "description": "Send a prompt, with no approval, to a tab YOU opened with open_session in an allow-listed group (see get_health.auto_prompt_groups); idempotent per request_id. Tabs the user opened still need submit_proposal", "inputSchema": owned_prompt_schema},
-            {"name": "list_sessions", "description": "List managed session snapshots", "inputSchema": {"type": "object"}},
-            {"name": "list_work_items", "description": "Read work-item context", "inputSchema": {"type": "object"}},
+            {"name": "send_owned_prompt", "description": "Send a prompt, with no approval, to any managed conversational tab (opened by you or by the user) in an allow-listed group (see get_health.auto_prompt_groups; \"*\" = all); idempotent per request_id", "inputSchema": owned_prompt_schema},
+            {"name": "list_sessions", "description": "List managed tabs: state (running/ready), mod_state (alive = booted, takes prompts; wait for it after open_session), linked work_item_id/work_item_title and workflow_state (active / waiting = aguardando / done); a tab follows its task", "inputSchema": {"type": "object"}},
+            {"name": "set_work_item_state", "description": "Move a Work Item between active, waiting (aguardando) and done (concluir), like the sidebar buttons; its tabs follow (waiting hides them from Caio's tab bar; done closes them, and a tab that completes its own task is closed too). work_item_id takes the wi_ id or the short number (\"CM-4\" or 4, see list_work_items.ref). waiting only when the ball is with a third party (Teams reply, someone else's PR) or Caio asks; a tab stopped waiting for Caio stays active; never re-park a task Caio resumed. done only when the work is finished or Caio asks (Claude Code clients only); active on a done task reopens it (needs the wi_ id: done tasks have no number). Idempotent per request_id", "inputSchema": state_schema},
+            {"name": "list_work_items", "description": "List open Work Items (tasks): number/ref (\"CM-4\": the short name Caio uses; active tasks 1..N by priority, waiting continue after them, so numbers shift when tasks change state), title, workflow_state, Jira key, description. include_done=true adds finished ones (no number)", "inputSchema": {"type": "object", "properties": {"include_done": {"type": "boolean"}}, "additionalProperties": False}},
+            {"name": "create_work_item", "description": "Create a manual Work Item (task) in the sidebar; an open task with the same title is returned instead of a twin. No approval; idempotent per request_id", "inputSchema": create_schema},
+            {"name": "get_tab_answer", "description": "Read the last answer a Claude tab wrote (text only, from its transcript) plus its last prompts, each tagged by: hermes (yours) or caio (typed by him straight in the tab): use after a [abas] card says it finished", "inputSchema": {"type": "object", "properties": {"session_key": {"type": "string", "minLength": 1, "maxLength": 128}}, "required": ["session_key"], "additionalProperties": False}},
+            {"name": "list_my_jira", "description": "Caio's open Jira issues (assigned to him, not Done) with status: the source for the day plan", "inputSchema": {"type": "object"}},
             {"name": "get_work_overview", "description": "Read the daily work overview", "inputSchema": {"type": "object"}},
             {"name": "poll_sources", "description": "Read new checkpointed Jira/Teams context", "inputSchema": {"type": "object"}},
             {"name": "search_jira", "description": "Search Jira context read-only", "inputSchema": {"type": "object", "properties": {"q": {"type": "string"}}, "required": ["q"]}},
@@ -172,7 +201,10 @@ class McpServer:
                 "serverInfo": {"name": "claudemanager-hermes-bridge", "version": "1.0"},
             }}
         if method == "tools/list":
-            return {"jsonrpc": "2.0", "id": request["id"], "result": {"tools": self.tools()}}
+            tools = self.tools()
+            if self.attestation is None:
+                tools = [tool for tool in tools if tool["name"] not in self.PROPOSAL_TOOLS]
+            return {"jsonrpc": "2.0", "id": request["id"], "result": {"tools": tools}}
         if method != "tools/call":
             raise McpProtocolError("unsupported MCP method")
         if not isinstance(params, dict) or not isinstance(params.get("name"), str):
@@ -180,6 +212,8 @@ class McpServer:
         arguments = params.get("arguments") or {}
         if not isinstance(arguments, dict):
             raise McpProtocolError("tools/call arguments must be an object")
+        if self.attestation is None and params["name"] in self.PROPOSAL_TOOLS:
+            raise McpProtocolError("unknown MCP tool")
         data, is_error = self._call_tool(params["name"], arguments)
         return {"jsonrpc": "2.0", "id": request["id"], "result": {
             "content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False)}],
@@ -191,10 +225,34 @@ class McpServer:
         paths = {
             "get_health": ("GET", "/v1/health"),
             "list_sessions": ("GET", "/v1/sessions"),
-            "list_work_items": ("GET", "/v1/work-items"),
             "get_work_overview": ("GET", "/v1/work-overview"),
             "poll_sources": ("GET", "/v1/agent-sources"),
         }
+        if name == "list_work_items":
+            path = "/v1/work-items?all=1" if args.get("include_done") is True else "/v1/work-items"
+            status, data = self._request_fn("GET", path)
+            return self._business_result(status, self._envelope(data, "claudemanager"))
+        if name == "get_tab_answer":
+            session_key = self._strict_identifier_args(args, {"session_key"}, "get_tab_answer")
+            status, data = self._request_fn(
+                "GET", "/v1/sessions/" + urllib.parse.quote(session_key, safe="") + "/last-answer")
+            return self._business_result(status, self._envelope(data, "claude_tab"))
+        if name == "list_my_jira":
+            status, data = self._request_fn("GET", "/v1/jira/mine")
+            return self._business_result(status, self._envelope(data, "jira"))
+        if name == "create_work_item":
+            title, description = args.get("title"), args.get("description")
+            if not isinstance(title, str) or not title.strip() or len(title) > 200:
+                raise McpProtocolError("create_work_item.title is invalid")
+            if description is not None and (not isinstance(description, str) or len(description) > 4000):
+                raise McpProtocolError("create_work_item.description is invalid")
+            ids = {key: value for key, value in args.items() if key not in {"title", "description"}}
+            self._validate_automatic_args(ids, "create_work_item", set())
+            payload = {"request_id": ids["request_id"], "title": title}
+            if description is not None:
+                payload["description"] = description
+            status, data = self._request_fn("POST", "/v1/work-items", payload)
+            return self._business_result(status, data)
         if name in paths:
             status, data = self._request_fn(*paths[name])
             return self._business_result(status, self._envelope(data, "claudemanager"))
@@ -228,6 +286,22 @@ class McpServer:
             payload = {key: args[key] for key in ("request_id", "session_key", "work_item_id")}
             status, data = self._request_fn("POST", "/v1/work-items/link", payload)
             return self._business_result(status, data)
+        if name == "set_work_item_state":
+            state = args.get("state")
+            if state not in ("active", "waiting", "done"):
+                raise McpProtocolError("set_work_item_state.state must be active, waiting or done")
+            if state == "done" and self.attestation is not None:
+                # The Hermes runtime parks and resumes tasks; closing one stays with Caio
+                # and the Claude Code tabs (client without attestation).
+                raise McpProtocolError("set_work_item_state.state done is not available to this client")
+            ids = {key: value for key, value in args.items() if key != "state"}
+            ref = ids.get("work_item_id")
+            if isinstance(ref, int) and not isinstance(ref, bool) and ref > 0:
+                ids["work_item_id"] = str(ref)  # a bare short number, "4"
+            self._validate_automatic_args(ids, "set_work_item_state", {"work_item_id"})
+            payload = {"request_id": ids["request_id"], "work_item_id": ids["work_item_id"], "state": state}
+            status, data = self._request_fn("POST", "/v1/work-items/state", payload)
+            return self._business_result(status, data)
         if name == "send_owned_prompt":
             text = args.get("text")
             if not isinstance(text, str) or not text.strip() or len(text) > 16000:
@@ -258,6 +332,8 @@ class McpServer:
         raise McpProtocolError("unknown MCP tool")
 
     def _attest_proposal(self, source: dict) -> dict:
+        if self.attestation is None:
+            raise McpProtocolError("proposals require a Hermes runtime attestation")
         proposal = copy.deepcopy(source)
         model = proposal.get("model")
         if not isinstance(model, dict) or model.get("provider") != MODEL_PROVIDER or model.get("name") != MODEL_NAME:
@@ -389,16 +465,29 @@ def main() -> int:
         server = McpServer(
             os.environ.get("CLAUDEMANAGER_AGENT_GATEWAY_URL", "http://127.0.0.1:8787"),
             gateway_token,
-            RuntimeAttestation.from_environment(),
+            # CLAUDEMANAGER_MCP_CLIENT=claude-code: no Hermes runtime to attest, so the
+            # proposal tools are hidden. Hermes keeps failing loud on a bad attestation.
+            None if os.environ.get("CLAUDEMANAGER_MCP_CLIENT") == "claude-code"
+            else RuntimeAttestation.from_environment(),
         )
     except (KeyError, ValueError) as exc:
         print(f"Hermes MCP adapter disabled: {exc}", file=sys.stderr)
         return 2
+    # Windows pipes default to cp1252: one emoji in a Teams message killed the
+    # process mid-call ("lost its stdio subprocess"). JSON-RPC over stdio is UTF-8.
+    sys.stdin.reconfigure(encoding="utf-8")
+    sys.stdout.reconfigure(encoding="utf-8")
     for line in sys.stdin:
+        request_id = None
         try:
-            response = server.handle(json.loads(line))
+            request = json.loads(line)
+            request_id = request.get("id") if isinstance(request, dict) else None
+            response = server.handle(request)
         except (json.JSONDecodeError, McpProtocolError) as exc:
-            response = {"jsonrpc": "2.0", "id": None, "error": {"code": -32602, "message": str(exc)}}
+            response = {"jsonrpc": "2.0", "id": request_id, "error": {"code": -32602, "message": str(exc)}}
+        except Exception as exc:  # one bad call must not take the server down
+            response = {"jsonrpc": "2.0", "id": request_id,
+                        "error": {"code": -32603, "message": f"internal error: {type(exc).__name__}"}}
         if response is not None:
             print(json.dumps(response, ensure_ascii=False), flush=True)
     return 0

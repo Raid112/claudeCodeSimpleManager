@@ -1018,6 +1018,21 @@ body.col-resizing {
 /* reload sessions button in the titlebar */
 #reload-sessions-btn{margin-left:8px}
 
+/* soft reload button (app.js _softReload): the label holds the outcome until the next click */
+#soft-reload-btn{margin-left:8px;white-space:nowrap}
+#soft-reload-btn.busy{opacity:.7;cursor:progress}
+#soft-reload-btn.ok{color:#5fd38d;border-color:#2f7a4f}
+#soft-reload-btn.warn{color:#e8b75a;border-color:#8a6a2a}
+#soft-reload-btn.err{color:#ff6b6b;border-color:#8a3a3a}
+
+/* account rate limits (5h / weekly) in the titlebar; usage-limits.js */
+.usage-limits{margin-left:12px;display:flex;gap:6px;-webkit-app-region:no-drag}
+.usage-limits[hidden]{display:none}
+.usage-chip{font-size:11px;padding:3px 9px;border:1px solid var(--border-dim);border-radius:var(--tr-sm);
+  color:var(--text-secondary);cursor:default;white-space:nowrap}
+.usage-chip.warn{color:var(--status-tooluse);border-color:var(--status-tooluse)}
+.usage-chip.high{color:var(--danger);border-color:var(--danger)}
+
 /* section headers */
 .sec-head{display:flex;align-items:center;gap:6px;padding:10px 12px 5px;color:var(--text-head);
   font-size:10px;font-weight:700;letter-spacing:1.3px;text-transform:uppercase;cursor:pointer;user-select:none}
@@ -1040,12 +1055,24 @@ body.col-resizing {
   cursor:grab;transition:opacity var(--ease)}
 .wi:hover .pri{opacity:1}
 .wi-body{min-width:0;flex:1}
+.wi-num{font-family:'Cascadia Code',Consolas,monospace;font-size:10px;font-weight:700;color:#fff;opacity:.6;
+  border:1px solid #3a3a44;border-radius:4px;padding:0 4px;flex:none;letter-spacing:.3px}
+.wi:hover .wi-num{opacity:1}
 .l1{display:flex;align-items:center;gap:6px}
 .wi-key{font-family:'Cascadia Code',Consolas,monospace;font-style:italic;font-size:11px;font-weight:600;
   color:var(--c);letter-spacing:.3px;text-shadow:0 0 7px color-mix(in srgb,var(--c) 50%,transparent);
   white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:150px}
 .wi-title{font-size:13px;line-height:1.35;color:var(--text-title);white-space:nowrap;overflow:hidden;
   text-overflow:ellipsis;margin-top:3px}
+/* descrição do item: duas linhas no card, o resto no tooltip; duplo-clique abre o editor */
+.wi-desc{font-size:11px;line-height:1.4;color:var(--text-head);margin-top:3px;overflow:hidden;
+  display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow-wrap:anywhere}
+.wi-desc.editing{display:block;overflow:visible}
+.wi-desc-input{display:block;width:100%;box-sizing:border-box;min-height:52px;resize:vertical;
+  background:var(--bg-primary);color:var(--text-primary);border:1px solid var(--accent);border-radius:3px;
+  font:inherit;line-height:1.4;padding:3px 5px;outline:none}
+.addDesc{float:right;color:inherit}
+.addDesc:hover{color:#fff}
 /* gaveta travada: só as abas deste item ficam expandidas na barra. Sinalizado por realce da
    borda (badge de texto colidiria com os ícones de arquivar/concluir que surgem no hover). */
 .wi.locked{border-color:color-mix(in srgb,var(--c) 55%,#191921);

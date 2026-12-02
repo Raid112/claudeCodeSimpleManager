@@ -204,6 +204,148 @@ def test_adapter_runs_as_documented_direct_script():
     assert "get_decision" in {tool["name"] for tool in responses[1]["result"]["tools"]}
 
 
+def test_task_tools_route_and_validate():
+    calls = []
+
+    def request(method, path, payload=None):
+        calls.append((method, path, payload))
+        return 201 if method == "POST" else 200, {"ok": True}
+
+    server = McpServer("http://127.0.0.1:1", "token", attestation(), request_fn=request)
+
+    def call(name, arguments):
+        return server.handle({"jsonrpc": "2.0", "id": name, "method": "tools/call",
+                              "params": {"name": name, "arguments": arguments}})
+
+    assert call("list_work_items", {})["result"]["isError"] is False
+    call("list_work_items", {"include_done": True})
+    call("list_my_jira", {})
+    call("create_work_item", {"request_id": "c-1", "title": "PR billing#1792", "description": "review"})
+    assert calls == [
+        ("GET", "/v1/work-items", None),
+        ("GET", "/v1/work-items?all=1", None),
+        ("GET", "/v1/jira/mine", None),
+        ("POST", "/v1/work-items", {"request_id": "c-1", "title": "PR billing#1792", "description": "review"}),
+    ]
+    for bad in ({"request_id": "c-2"}, {"request_id": "c-2", "title": " "},
+                {"request_id": "c-2", "title": "x", "extra": 1}):
+        try:
+            call("create_work_item", bad)
+        except McpProtocolError:
+            pass
+        else:
+            raise AssertionError(f"create_work_item must reject {bad}")
+
+
+def test_stdio_survives_non_cp1252_text():
+    # A Teams message with an emoji killed the process on Windows (cp1252 pipe).
+    import http.server
+    import threading
+    emoji = chr(0x1F600)
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = json.dumps({"results": [{"text": "oi " + emoji}]}, ensure_ascii=False).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    httpd = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    env = os.environ.copy()
+    env.update({
+        "CLAUDEMANAGER_HERMES_TOKEN": "test-token-not-a-secret-1234567890",
+        "CLAUDEMANAGER_AGENT_GATEWAY_URL": f"http://127.0.0.1:{httpd.server_address[1]}",
+        "HERMES_PROFILE": "claudemanager-test", "HERMES_VERSION": "0.19.0",
+        "HERMES_PROVIDER": "openai-codex", "HERMES_MODEL": "gpt-5.6-luna",
+        "HERMES_CONFIG_HASH": "a" * 64, "HERMES_SESSION_ID": "stdio-test",
+    })
+    env.pop("PYTHONIOENCODING", None)
+    env.pop("PYTHONUTF8", None)
+    lines = ('{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"poll_sources","arguments":{}}}\n'
+             '{"jsonrpc":"2.0","id":2,"method":"ping"}\n')
+    try:
+        process = subprocess.run(
+            [sys.executable, str(ROOT / "integrations" / "hermes" / "mcp_server.py")],
+            input=lines.encode("utf-8"), capture_output=True, cwd=str(ROOT.parent), env=env, timeout=30,
+        )
+    finally:
+        httpd.shutdown()
+    assert process.returncode == 0, process.stderr
+    responses = [json.loads(line) for line in process.stdout.decode("utf-8").splitlines() if line.strip()]
+    assert [r["id"] for r in responses] == [1, 2], responses
+    assert emoji in json.dumps(responses[0], ensure_ascii=False)
+
+
+
+def test_claude_code_client_runs_without_attestation_and_hides_proposals():
+    calls = []
+    server = McpServer("http://127.0.0.1:1", "token", None,
+                       request_fn=lambda *args: (calls.append(args), (200, {"ok": True}))[1])
+    listed = server.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
+    names = {tool["name"] for tool in listed["result"]["tools"]}
+    assert "list_sessions" in names and "send_owned_prompt" in names
+    assert not names & McpServer.PROPOSAL_TOOLS, names
+    try:
+        server.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                       "params": {"name": "submit_proposal", "arguments": {"proposal": {}}}})
+    except McpProtocolError:
+        pass
+    else:
+        raise AssertionError("proposal tool must be refused without attestation")
+    server.handle({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                   "params": {"name": "get_health", "arguments": {}}})
+    assert calls and calls[-1][1] == "/v1/health"
+
+
+def test_set_work_item_state_done_is_claude_code_only_and_takes_short_refs():
+    calls = []
+
+    def request(method, path, payload=None):
+        calls.append((method, path, payload))
+        return 201, {"work_item": {"ok": True}}
+
+    def call(server, arguments):
+        return server.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                              "params": {"name": "set_work_item_state", "arguments": arguments}})
+
+    claude = McpServer("http://127.0.0.1:1", "token", None, request_fn=request)
+    schema = next(t for t in claude.tools() if t["name"] == "set_work_item_state")["inputSchema"]
+    assert "done" in schema["properties"]["state"]["enum"]
+    assert call(claude, {"request_id": "r-1", "work_item_id": "CM-4", "state": "done"})["result"]["isError"] is False
+    assert call(claude, {"request_id": "r-2", "work_item_id": 4, "state": "done"})["result"]["isError"] is False
+    assert [c[2]["work_item_id"] for c in calls] == ["CM-4", "4"], calls
+    assert calls[0][2]["state"] == "done"
+    for bad in ({"request_id": "r-3", "work_item_id": True, "state": "done"},
+                {"request_id": "r-3", "work_item_id": 4.5, "state": "done"},
+                {"request_id": "r-3", "work_item_id": "CM 4;x", "state": "done"},
+                {"request_id": "r-3", "work_item_id": "CM-4", "state": "closed"}):
+        try:
+            call(claude, bad)
+        except McpProtocolError:
+            pass
+        else:
+            raise AssertionError(f"must reject {bad}")
+    # Hermes (attested) keeps its old vocabulary: it can park, it cannot close
+    hermes = McpServer("http://127.0.0.1:1", "token", attestation(), request_fn=request)
+    hschema = next(t for t in hermes.tools() if t["name"] == "set_work_item_state")["inputSchema"]
+    assert "done" in hschema["properties"]["state"]["enum"]  # one shared schema; the call is what is gated
+    before = len(calls)
+    try:
+        call(hermes, {"request_id": "r-4", "work_item_id": "wi_1", "state": "done"})
+    except McpProtocolError:
+        pass
+    else:
+        raise AssertionError("Hermes must not close tasks")
+    assert len(calls) == before
+    assert call(hermes, {"request_id": "r-5", "work_item_id": "wi_1", "state": "waiting"})["result"]["isError"] is False
+
+
 if __name__ == "__main__":
     tests = [value for name, value in globals().items() if name.startswith("test_")]
     for test in tests:
