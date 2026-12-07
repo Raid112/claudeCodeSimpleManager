@@ -268,13 +268,69 @@ class App {
             // o próximo tick. Olha o DOM, não uma flag: sem editor na tela, nada segura.
             if (document.querySelector('.wi-desc-input, .sidebar-rename-input, .tab-rename-input')) return;
             await this.refreshWorkItems();
+            await this._reconcileSuspension();
         }, 5000);
     }
 
-    async openTerminal(groupName, path, continueSession = false, claudeSessionId = null, terminalType = null, agentSessionId = null, sessionKey = null) {
+    /** Parked task's tab off screen → ask the backend to suspend it (it says no while the
+     * tab is mid-turn or its process tree is using CPU). Suspended tab whose task came back
+     * (by hand or a Teams reply) or that is on screen → wake. Active tasks: untouched. */
+    async _reconcileSuspension() {
+        const api = window.pywebview && window.pywebview.api;
+        if (!api || typeof api.suspend_terminal !== 'function') return;
+        for (const [id, info] of Object.entries(this.terminals)) {
+            const inst = info.instance;
+            const move = SuspendPolicy.decide({
+                hidden: this.isTabHidden(id),
+                suspended: !!inst.suspended,
+                active: id === this.activeTerminalId,
+                busy: !!inst._suspendBusy,
+            });
+            if (move === 'wake') {
+                await this.wakeTerminal(id);
+            } else if (move === 'suspend') {
+                inst._suspendBusy = true;
+                try {
+                    const verdict = await api.suspend_terminal(id);
+                    if (verdict === 'suspended' && !inst.suspended) {
+                        inst.suspended = true;
+                        inst.backendState = null;
+                        inst.term.write(SUSPENDED_BANNER);
+                        if (typeof UiLog !== 'undefined') UiLog.push('tab.suspend', { session: id });
+                        this.sidebar.render();
+                    }
+                } catch (e) { /* best-effort: next tick asks again */ }
+                finally { inst._suspendBusy = false; }
+            }
+        }
+    }
+
+    async wakeTerminal(sessionId) {
+        const info = this.terminals[sessionId];
+        if (!info || !info.instance.suspended || info.instance._suspendBusy) return false;
+        const inst = info.instance;
+        inst._suspendBusy = true;
+        try {
+            inst.fit();
+            const { cols, rows } = inst.term;
+            inst.term.write(WAKING_BANNER);
+            const ok = await window.pywebview.api.wake_terminal(sessionId, cols, rows);
+            if (ok) inst.suspended = false;
+            if (typeof UiLog !== 'undefined') UiLog.push('tab.wake', { session: sessionId, cols, rows, ok: !!ok });
+            this.tabBar.render();
+            this.sidebar.render();
+            return !!ok;
+        } catch (e) {
+            return false;
+        } finally {
+            inst._suspendBusy = false;
+        }
+    }
+
+    async openTerminal(groupName, path, continueSession = false, claudeSessionId = null, terminalType = null, agentSessionId = null, sessionKey = null, suspended = false) {
         const result = await window.pywebview.api.open_terminal(
             groupName, path, 120, 30, terminalType, continueSession, claudeSessionId,
-            agentSessionId, sessionKey);
+            agentSessionId, sessionKey, !!suspended);
         const sessionId = result.session_id;
         // Fresh claude sessions get their claude_session_id at spawn — capture it so the
         // work-item link is available immediately (no waiting for the 2s poll to backfill).
@@ -290,6 +346,8 @@ class App {
 
         // Create xterm instance
         const instance = new TerminalInstance(sessionId, this.wsPort, wrapper, result.ws_capability);
+        instance.suspended = !!result.suspended;
+        if (instance.suspended) instance.term.write(SUSPENDED_BANNER);
 
         this.terminals[sessionId] = {
             instance,
@@ -310,6 +368,11 @@ class App {
 
     switchToTerminal(sessionId) {
         if (!this.terminals[sessionId]) return;
+        // Opening a suspended tab (sidebar click, task back to active) brings its process
+        // back. Not during restore: openTerminal switches to every tab it opens.
+        if (!this._restoring && this.terminals[sessionId].instance.suspended) {
+            this.wakeTerminal(sessionId);
+        }
 
         // Save scroll position of the outgoing terminal
         if (this.activeTerminalId && this.terminals[this.activeTerminalId]) {
@@ -459,6 +522,7 @@ class App {
             const serverData = serverMap[id];
             if (serverData !== undefined) {
                 info.instance.alive = serverData.is_alive;
+                if (!info.instance._suspendBusy) info.instance.suspended = !!serverData.suspended;
                 // Sync the Claude session id from the backend — and FOLLOW it when it
                 // changes (user ran /clear or /resume, backend reconciled + migrated the
                 // link). Not just the first-detect case, or restore would resume the old id.
@@ -569,7 +633,10 @@ class App {
                     const tType = tab.terminal_type || null;
                     const providerSessionId = tab.agent_session_id || tab.claude_session_id || null;
                     if (providerSessionId) {
-                        await this.openTerminal(tab.group_name, tab.path, false, tab.claude_session_id, tType, providerSessionId, tab.session_key || null);
+                        // Parked task's tab: registered without a process (the backend
+                        // ignores it for a tab that cannot resume as itself).
+                        const parked = SuspendPolicy.savedTabWaiting(tab, this.workItems);
+                        await this.openTerminal(tab.group_name, tab.path, false, tab.claude_session_id, tType, providerSessionId, tab.session_key || null, parked);
                     } else {
                         await this.openTerminal(tab.group_name, tab.path, tType === 'claude', null, tType, null, tab.session_key || null);
                     }

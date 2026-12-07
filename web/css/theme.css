@@ -604,6 +604,11 @@ body.col-resizing {
     border-color: var(--status-stopped);
     box-shadow: 0 0 4px var(--status-stopped);
 }
+.tab .tab-dot.suspended {
+    background: transparent;
+    border-color: var(--status-stopped);
+    box-shadow: none;
+}
 
 .cache-timer {
     font-size: 9px;
@@ -1163,6 +1168,8 @@ body.col-resizing {
   border-top-color:var(--status-tooluse);animation:wiSpin .9s linear infinite}
 .d-active{background:var(--status-active);box-shadow:0 0 6px var(--status-active)}
 .d-stopped{background:var(--status-stopped)}
+/* Suspended (parked task's tab, no process): hollow ring, no glow. */
+.d-suspended{background:transparent;box-shadow:inset 0 0 0 1.5px var(--status-stopped)}
 @keyframes wiSpin{to{transform:rotate(360deg)}}
 @media (prefers-reduced-motion:reduce){.d-tooluse::after{animation:none!important}}
 

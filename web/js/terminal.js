@@ -91,6 +91,8 @@ class TerminalInstance {
         this.container = container;
         this.ws = null;
         this.alive = true;
+        this.suspended = false;     // parked task's tab with no process (suspend-policy.js)
+        this._suspendBusy = false;
         this._disposed = false;
         this._wsGeneration = 0;
         this._wsConnected = false;
@@ -413,7 +415,8 @@ class TerminalInstance {
     }
 
     /**
-     * Returns status: 'running' | 'ready' | 'tooluse' | 'waiting' | 'stopped'.
+     * Returns status: 'running' | 'ready' | 'tooluse' | 'waiting' | 'stopped' | 'suspended'.
+     * 'suspended' = parked task's tab with its process gone; opening it resumes.
      * 'tooluse'  = waiting for tool-use permission (composer blocked; answer in terminal).
      * 'waiting'  = idle, waiting for your input (composer free).
      * 'ready'    = finished responding (idle at prompt).
@@ -425,6 +428,7 @@ class TerminalInstance {
      * is read multiple times per poll and must stay side-effect free.
      */
     get status() {
+        if (this.suspended) return 'suspended';
         if (!this.alive || (this._sawDisconnect && !this._wsConnected)) return 'stopped';
 
         const idleMs = Date.now() - this.lastOutputTime;

@@ -4,3 +4,4 @@ websockets>=12.0
 windows-toasts>=1.1.1
 httpx>=0.27
 msal>=1.30
+psutil>=5.9

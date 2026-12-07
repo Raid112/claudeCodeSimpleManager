@@ -77,6 +77,22 @@ python tests/ui_log_check.py
 
 16. **terminal/task_tools.py + mods/claudemanager-bridge/.mcp.json** — Tools que a própria sessão Claude de uma aba mod chama pra mexer nos Work Items do launcher: `list_tasks` (todas, com estado `active`/`waiting`/`done`, posição na prioridade e status das abas ligadas), `create_task` (TODO manual com `description`; título repetido entre os abertos devolve o item que já existe; `link_this_tab` opcional) e `update_task` (título/descrição), `complete_task` (= botão concluir: o `refreshWorkItems` fecha as abas da tarefa em até 5s, inclusive a que chamou) e `reopen_task` (só por `wi_` id; abas fechadas não voltam). Toda tool com `id` aceita o `wi_` id ou o número curto `CM-4`/`4`. **Numeração:** `work_items.task_numbers` deriva o número (não é gravado): ativas 1..N por `sort_order`, aguardando continuam em N+1, concluída não tem número; muda quando a tarefa conclui/reordena/estaciona/acorda, então a tool resolve na hora e o resultado devolve `id` e `título`. O mesmo vale no server `claudemanager` (`set_work_item_state` com `state=done`, só pra cliente Claude Code; `active` numa concluída reabre; `list_work_items` devolve `number`/`ref`) e no chip `CM-n` da sidebar (`wiTaskNumbers`). É um servidor MCP (Streamable HTTP só com resposta JSON, sem SSE nem sessão) no mesmo listener do `ModBridgeServer`, em `POST /mcp`, atrás do mesmo token por aba; o `.mcp.json` do mod aponta pra `${CLAUDEMANAGER_BRIDGE_URL}/mcp`. Na sessão as tools se chamam `mcp__plugin_claudemanager-bridge_launcher__*` e ficam atrás do ToolSearch. O item criado aparece na sidebar no tick de 5s do `refreshWorkItems`. Coberto por `tests/task_tools_check.py`.
 
+**Abas suspensas (task aguardando):** aba de task estacionada fica sem processo e volta com `--resume` quando precisa. Aba de task ativa nunca é mexida. O motivo: cada aba claude sobe ~15-20 MCPs, ~2 GB de commit por aba.
+- O `PtySession` continua registrado (mesmo tab id, `session_key` e WebSocket) com `suspended=True` e `pty=None`.
+  - `is_alive` fica True: o reader do WS não fecha e não sai `process_exited`.
+  - `read`/`write`/`resize`/`kill` não fazem nada.
+- **Suspender:** o tick de 5s do frontend (`App._reconcileSuspension`, regra em `web/js/suspend-policy.js`) pede `suspend_terminal` pra aba escondida (`isTabHidden`) que não está na tela.
+  - Quem decide é o `PtyManager.suspend_session`. Responde `busy` se o hook state for `running`/`tooluse`, ou se a árvore de processos (psutil, todos os descendentes) usou 15% ou mais de um núcleo em pelo menos 60 s. Exemplo: testes rodando em background.
+  - Enquanto a segunda amostra não fecha os 60 s, responde `measuring`. CPU que não dá pra medir conta como `busy`.
+- **Acordar:**
+  - A task volta a ficar ativa, pela mão ou por resposta no Teams: o reconciliador chama `wake_terminal`.
+  - Clicar na aba: `switchToTerminal` acorda.
+  - Prompt do Hermes (`send_owned_prompt`/`send_prompt`): o `_ensure_awake` acorda, espera o hello do mod (ou `HOOKS_WAKE_GRACE_S` em modo hooks) e só então escreve.
+- **No boot:** a aba de task aguardando volta como suspensa (`SuspendPolicy.savedTabWaiting`).
+- **Exceções:** powershell e codex/opencode sem session id nunca suspendem (`PtySession.resumable`).
+- **Config:** `config.json` → `"suspend_waiting": false` desliga.
+- Coberto por `tests/suspend_check.py` e `tests/suspend-policy.test.js`.
+
 **Hermes wake (terminal/hermes_kanban.py):** `KanbanEventsPublisher` reaproveita o tail/normalizador de `hermes_events` e troca só a entrega: junta 45s de eventos de abas ligadas a uma tarefa num card `[abas]` e acorda o chat local aberto do Hermes via `hermes kanban create / notify-subscribe --platform local --delivery-mode wake / complete`. `config.json` → `hermes_wake`: `kanban` (padrão), `webhook` (rota antiga) ou `off`. O Hermes lê o que a aba disse por `GET /v1/sessions/<key>/last-answer` (último texto do transcript). Coberto por `tests/hermes_kanban_check.py`.
 
 **Data flow:** User input → xterm.js → WebSocket → pywinpty → Claude CLI → pywinpty → WebSocket → xterm.js

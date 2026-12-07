@@ -126,6 +126,7 @@ class PtySession:
         mod_bridge=None,
         mod_dir: str = None,
         hello_timeout_s: float = 30.0,
+        suspended: bool = False,
     ):
         self.id = session_id
         self.group_name = group_name
@@ -147,7 +148,26 @@ class PtySession:
         # True only while restart() swaps the PTY: the ws reader polls is_alive between
         # reads, and the old process dying mid-swap must not close the tab's websocket.
         self._respawning = False
-        self.pty = self._spawn(cols, rows, continue_session, resume)
+        # Suspended = registered tab (same id, session_key, websocket) with no process
+        # underneath: a parked ("aguardando") task's tab costs ~2 GB of commit per
+        # claude + MCP tree for nothing. wake() resumes it with --resume.
+        self._cols, self._rows = cols, rows
+        self.suspended = bool(suspended) and self.resumable
+        if self.suspended:
+            self._out_tail, self._out_total, self._tool_marks = "", 0, {}
+            self.pty = None
+        else:
+            self.pty = self._spawn(cols, rows, continue_session, resume)
+
+    @property
+    def resume_id(self) -> str | None:
+        return self.claude_session_id if self.terminal_type == "claude" else self.agent_session_id
+
+    @property
+    def resumable(self) -> bool:
+        """Only a conversational tab with a known provider session can come back as
+        itself after its process is gone; anything else would wake as a new chat."""
+        return self.terminal_type in {"claude", "codex", "opencode"} and bool(self.resume_id)
 
     def _spawn(self, cols: int, rows: int, continue_session: bool, resume: bool):
         # What the process printed lately, and how much it printed before each open
@@ -216,14 +236,72 @@ class PtySession:
                 continue_session=(self.terminal_type == "claude" and not resume_id),
                 resume=bool(resume_id),
             )
+            self.suspended = False
+            self._cols, self._rows = cols, rows
             ui_log.log("pty.restart", src="py", session=self.id, cols=cols, rows=rows,
                        resumed=bool(resume_id))
         finally:
             self._respawning = False
 
+    def suspend(self) -> bool:
+        """Kill the process tree and keep the tab. is_alive stays True while suspended,
+        so the websocket reader idles instead of closing and get_all_sessions does not
+        report a process_exited. Late mod events from the dying process are dropped
+        (on_* ignore a tab with no mod state) and its token is revoked."""
+        if self.suspended or not self.resumable:
+            return False
+        self.suspended = True
+        pty, self.pty = self.pty, None
+        _kill_tree(pty)
+        self.mod = None
+        if self.mod_bridge is not None:
+            try:
+                self.mod_bridge.tokens.revoke(self.id)
+            except Exception:
+                pass
+        delete_state(self.id)
+        self._tool_marks = {}
+        ui_log.log("pty.suspend", src="py", session=self.id)
+        return True
+
+    def wake(self, cols: int | None = None, rows: int | None = None) -> bool:
+        """Start the process again with --resume under the same tab id. The tab's
+        websocket (if attached) picks the new PTY up on its next read."""
+        if not self.suspended:
+            return False
+        cols, rows = cols or self._cols, rows or self._rows
+        self._respawning = True
+        try:
+            self.pty = self._spawn(cols, rows, continue_session=False, resume=True)
+            self.suspended = False
+            self._cols, self._rows = cols, rows
+            ui_log.log("pty.wake", src="py", session=self.id, cols=cols, rows=rows)
+        finally:
+            self._respawning = False
+        return True
+
+    def cpu_seconds(self) -> float | None:
+        """User+system CPU of the whole process tree (powershell, claude, MCP servers,
+        background shells). None when it cannot be measured: callers treat that as busy."""
+        if self.pty is None:
+            return None
+        try:
+            import psutil
+            root = psutil.Process(self.pty.pid)
+            total = 0.0
+            for proc in [root] + root.children(recursive=True):
+                try:
+                    t = proc.cpu_times()
+                    total += t.user + t.system
+                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                    continue
+            return total
+        except Exception:
+            return None
+
     @property
     def is_alive(self) -> bool:
-        if self._respawning:
+        if self._respawning or self.suspended:
             return True
         try:
             return self.pty.isalive()
@@ -231,6 +309,8 @@ class PtySession:
             return False
 
     def read(self) -> str:
+        if self.pty is None:
+            return ""
         try:
             data = self.pty.read()
         except Exception:
@@ -257,6 +337,8 @@ class PtySession:
         return since > 0 and shows_permission_dialog(tail[-since:])
 
     def write(self, data: str):
+        if self.pty is None:
+            return False
         try:
             log_input_boundary("pty-write", data, session_id=self.id)
             self.pty.write(data)
@@ -270,6 +352,9 @@ class PtySession:
         broken until some later resize happens to succeed (switching tabs, minimizing) --
         the exact symptom being chased. Still best-effort, but no longer silent: both
         outcomes land in the UI log next to the frontend's own resize records."""
+        self._cols, self._rows = cols, rows
+        if self.pty is None:
+            return
         try:
             self.pty.set_size(cols, rows)
             ui_log.log("pty.resize", src="py", session=self.id, cols=cols, rows=rows)
@@ -278,6 +363,8 @@ class PtySession:
                        error=f"{type(exc).__name__}: {exc}")
 
     def kill(self):
+        if self.pty is None:
+            return
         try:
             self.pty.write("exit\r\n")
         except Exception:
@@ -303,6 +390,8 @@ class PtyManager:
         # it concurrently for the same dead session.
         self._exit_reported: set[str] = set()
         self._exit_report_lock = threading.Lock()
+        # suspend_session's idle check: tab id -> (monotonic ts, tree CPU seconds).
+        self._cpu_samples: dict[str, tuple[float, float]] = {}
 
     def create_session(
         self,
@@ -315,7 +404,10 @@ class PtyManager:
         claude_session_id: str = None,
         agent_session_id: str = None,
         session_key: str = None,
+        suspended: bool = False,
     ) -> PtySession:
+        """``suspended=True`` registers the tab without starting a process (a parked
+        task's tab at startup). Ignored for a tab that could not resume as itself."""
         session_id = str(uuid.uuid4())[:8]
 
         # Decide how to launch claude and what session id it will own.
@@ -351,10 +443,11 @@ class PtyManager:
             mod_bridge=self.mod_bridge,
             mod_dir=self.mod_dir,
             hello_timeout_s=self.hello_timeout_s,
+            suspended=suspended,
         )
         self.sessions[session_id] = session
         self.registry.register(session)
-        if terminal_type in {"codex", "opencode"} and not agent_session_id:
+        if terminal_type in {"codex", "opencode"} and not agent_session_id and not session.suspended:
             thread = threading.Thread(
                 target=self._discover_agent_session,
                 args=(session, codex_root, codex_before, opencode_db, opencode_before, started_at_ms),
@@ -399,7 +492,85 @@ class PtyManager:
             return False
         with self.registry.lock_for(session.session_key):
             session.restart(cols, rows, mode=mode)
+        self._cpu_samples.pop(session_id, None)
         return True
+
+    # ---------- suspend / wake (parked tasks' tabs) ----------
+    # Idle = the whole process tree used under SUSPEND_IDLE_CPU_RATIO of one core,
+    # averaged over at least SUSPEND_IDLE_WINDOW_S. Measured 2026-12-07: idle tabs
+    # (claude + ~15 MCPs) sit at 3-6% of a core, a tab running tests in the
+    # background at 2000%, a tab mid-turn at 60-100%.
+    SUSPEND_IDLE_WINDOW_S = 60.0
+    SUSPEND_IDLE_CPU_RATIO = 0.15
+    SUSPEND_SAMPLE_MAX_AGE_S = 600.0
+    # Hooks-mode tabs send no hello: give the resumed TUI this long before writing.
+    HOOKS_WAKE_GRACE_S = 8.0
+    MOD_WAKE_SETTLE_S = 1.0
+
+    def suspend_session(self, session_id: str, now: float | None = None) -> str:
+        """Suspend a tab only if it is idle. Returns:
+        ``suspended`` (now or already), ``unsupported`` (cannot resume as itself),
+        ``busy`` (mid-turn, permission dialog, or the tree is using CPU: background
+        tests/builds), ``measuring`` (needs a second CPU sample at least
+        SUSPEND_IDLE_WINDOW_S after the first; cheap to call every few seconds),
+        ``not_found``."""
+        session = self.sessions.get(session_id)
+        if session is None:
+            return "not_found"
+        if session.suspended:
+            return "suspended"
+        if not session.resumable:
+            return "unsupported"
+        st = read_state(session.id)
+        if st and st.get("status") in ("running", "tooluse"):
+            self._cpu_samples.pop(session_id, None)
+            return "busy"
+        now = time.monotonic() if now is None else now
+        prev = self._cpu_samples.get(session_id)
+        if prev is not None and now - prev[0] < self.SUSPEND_IDLE_WINDOW_S:
+            return "measuring"
+        cpu = session.cpu_seconds()
+        if cpu is None:
+            self._cpu_samples.pop(session_id, None)
+            return "busy"
+        if prev is None or now - prev[0] > self.SUSPEND_SAMPLE_MAX_AGE_S:
+            self._cpu_samples[session_id] = (now, cpu)
+            return "measuring"
+        ratio = (cpu - prev[1]) / max(now - prev[0], 1e-6)
+        if ratio >= self.SUSPEND_IDLE_CPU_RATIO:
+            self._cpu_samples[session_id] = (now, cpu)
+            return "busy"
+        self._cpu_samples.pop(session_id, None)
+        with self.registry.lock_for(session.session_key):
+            session.suspend()
+        return "suspended"
+
+    def wake_session(self, session_id: str, cols: int | None = None, rows: int | None = None) -> bool:
+        session = self.sessions.get(session_id)
+        if session is None:
+            return False
+        with self.registry.lock_for(session.session_key):
+            woke = session.wake(cols, rows)
+        self._cpu_samples.pop(session_id, None)
+        return woke
+
+    def _ensure_awake(self, session: "PtySession") -> None:
+        """A programmatic prompt to a suspended tab: wake it and wait until the TUI
+        can take input. A prompt written before the mod's hello can be lost
+        (agent_gateway). Nothing is read here: the tab's websocket drains the PTY."""
+        if not getattr(session, "suspended", False):
+            return
+        self.wake_session(session.id)
+        if session.mode == "mod":
+            deadline = time.monotonic() + session.hello_timeout_s
+            while time.monotonic() < deadline:
+                mod = session.mod
+                if mod is not None and mod.hello:
+                    break
+                time.sleep(0.25)
+            time.sleep(self.MOD_WAKE_SETTLE_S)
+        else:
+            time.sleep(self.HOOKS_WAKE_GRACE_S)
 
     # ---------- mod bridge sink (terminal/mod_bridge.py) ----------
     def on_hello(self, tab_id: str, body: dict) -> None:
@@ -458,6 +629,7 @@ class PtyManager:
             return
         try:
             self.sessions.pop(session_id, None)
+            self._cpu_samples.pop(session_id, None)
             delete_state(session.id)  # state is keyed by tab id
             if self.mod_bridge is not None:
                 self.mod_bridge.tokens.revoke(session.id)
@@ -521,6 +693,7 @@ class PtyManager:
                 text, bracketed_paste_mode=True, provider=session.terminal_type)
         except InputProtocolError:
             raise
+        self._ensure_awake(session)
         with self.registry.lock_for(session_key):
             decision = agent_decisions.get_decision(decision_id)
             if decision is None:
@@ -593,6 +766,7 @@ class PtyManager:
             text, bracketed_paste_mode=True, provider=session.terminal_type)
         if not submit and prepared.endswith("\r"):
             prepared = prepared[:-1]
+        self._ensure_awake(session)
         with self.registry.lock_for(session_key):
             try:
                 return bool(session.write(prepared))
@@ -627,6 +801,7 @@ class PtyManager:
                     "group_name": s.group_name,
                     "path": s.path,
                     "is_alive": alive,
+                    "suspended": bool(getattr(s, "suspended", False)),
                     "claude_session_id": s.claude_session_id,
                     "agent_session_id": s.agent_session_id,
                     "session_key": s.session_key,

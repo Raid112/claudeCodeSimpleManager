@@ -309,7 +309,10 @@ class Bridge:
         claude_session_id: str = None,
         agent_session_id: str = None,
         session_key: str = None,
+        suspended: bool = False,
     ) -> dict:
+        """``suspended=True`` (restore of a parked task's tab) registers the tab
+        without a process; honored only while ``suspend_waiting`` is on."""
         if terminal_type is None:
             terminal_type = self.get_terminal_type()
         session = self.pty_manager.create_session(
@@ -322,6 +325,7 @@ class Bridge:
             claude_session_id=claude_session_id,
             agent_session_id=agent_session_id,
             session_key=session_key,
+            suspended=bool(suspended) and self._suspend_waiting_enabled(),
         )
         return {
             "session_id": session.id,
@@ -335,7 +339,29 @@ class Bridge:
             "claude_session_id": session.claude_session_id,
             "agent_session_id": session.agent_session_id,
             "session_key": session.session_key,
+            "suspended": session.suspended,
         }
+
+    @staticmethod
+    def _suspend_waiting_enabled() -> bool:
+        """config.json → "suspend_waiting" (default on): parked tasks' tabs drop their
+        process when idle and resume with --resume when the task comes back."""
+        try:
+            return bool(_load_config().get("suspend_waiting", True))
+        except Exception:
+            return False
+
+    def suspend_terminal(self, session_id: str) -> str:
+        """Called by the frontend for a parked task's tab that is not on screen. The
+        idle gate lives in PtyManager.suspend_session (state + tree CPU over 60s);
+        returns its verdict, or ``disabled``."""
+        if not self._suspend_waiting_enabled():
+            return "disabled"
+        return self.pty_manager.suspend_session(session_id)
+
+    def wake_terminal(self, session_id: str, cols: int = 120, rows: int = 30) -> bool:
+        """Resume a suspended tab in place (same tab id and websocket)."""
+        return self.pty_manager.wake_session(session_id, cols, rows)
 
     def restart_terminal(self, session_id: str, cols: int = 120, rows: int = 30,
                          mode: str | None = None) -> bool:
