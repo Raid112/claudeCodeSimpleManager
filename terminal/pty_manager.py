@@ -280,24 +280,39 @@ class PtySession:
             self._respawning = False
         return True
 
-    def cpu_seconds(self) -> float | None:
-        """User+system CPU of the whole process tree (powershell, claude, MCP servers,
-        background shells). None when it cannot be measured: callers treat that as busy."""
+    def cpu_snapshot(self) -> dict | None:
+        """User+system CPU per process of the whole tree (powershell, claude, MCP
+        servers, background shells, test hosts), keyed by (pid, create_time) so a
+        recycled pid is a new process. None when it cannot be measured: callers treat
+        that as busy. Per process, not a tree total: a busy child that exits between
+        two samples would take its whole CPU history out of a total and make a build
+        look idle."""
         if self.pty is None:
             return None
         try:
             import psutil
             root = psutil.Process(self.pty.pid)
-            total = 0.0
+            snap = {}
             for proc in [root] + root.children(recursive=True):
                 try:
                     t = proc.cpu_times()
-                    total += t.user + t.system
+                    snap[(proc.pid, proc.create_time())] = t.user + t.system
                 except (psutil.NoSuchProcess, psutil.AccessDenied):
                     continue
-            return total
+            return snap
         except Exception:
             return None
+
+    @staticmethod
+    def cpu_used_between(prev: dict, cur: dict) -> float:
+        """CPU spent between two snapshots by the processes alive at `cur`: survivors
+        count their delta, newcomers their full time (a compiler/test host spawned in
+        the window). Processes that exited in the window count nothing, which is why
+        callers also refuse when a big share of the earlier tree is gone."""
+        used = 0.0
+        for key, cpu in cur.items():
+            used += max(cpu - prev.get(key, 0.0), 0.0)
+        return used
 
     @property
     def is_alive(self) -> bool:
@@ -390,8 +405,8 @@ class PtyManager:
         # it concurrently for the same dead session.
         self._exit_reported: set[str] = set()
         self._exit_report_lock = threading.Lock()
-        # suspend_session's idle check: tab id -> (monotonic ts, tree CPU seconds).
-        self._cpu_samples: dict[str, tuple[float, float]] = {}
+        # suspend_session's idle check: tab id -> (monotonic ts, per-process CPU snapshot).
+        self._cpu_samples: dict[str, tuple[float, dict]] = {}
 
     def create_session(
         self,
@@ -503,6 +518,7 @@ class PtyManager:
     SUSPEND_IDLE_WINDOW_S = 60.0
     SUSPEND_IDLE_CPU_RATIO = 0.15
     SUSPEND_SAMPLE_MAX_AGE_S = 600.0
+    SUSPEND_HEAVY_EXIT_CPU_S = 5.0
     # Hooks-mode tabs send no hello: give the resumed TUI this long before writing.
     HOOKS_WAKE_GRACE_S = 8.0
     MOD_WAKE_SETTLE_S = 1.0
@@ -529,19 +545,30 @@ class PtyManager:
         prev = self._cpu_samples.get(session_id)
         if prev is not None and now - prev[0] < self.SUSPEND_IDLE_WINDOW_S:
             return "measuring"
-        cpu = session.cpu_seconds()
-        if cpu is None:
+        snap = session.cpu_snapshot()
+        if not snap:
             self._cpu_samples.pop(session_id, None)
             return "busy"
         if prev is None or now - prev[0] > self.SUSPEND_SAMPLE_MAX_AGE_S:
-            self._cpu_samples[session_id] = (now, cpu)
+            self._cpu_samples[session_id] = (now, snap)
             return "measuring"
-        ratio = (cpu - prev[1]) / max(now - prev[0], 1e-6)
-        if ratio >= self.SUSPEND_IDLE_CPU_RATIO:
-            self._cpu_samples[session_id] = (now, cpu)
+        prev_snap = prev[1]
+        ratio = PtySession.cpu_used_between(prev_snap, snap) / max(now - prev[0], 1e-6)
+        # Processes that exited inside the window took their CPU with them. If a
+        # heavy one left (a build or test run finishing), measure again instead of
+        # trusting a quiet-looking remainder. Short-lived helpers (git, shells) that
+        # come and go while idle carry almost no CPU and do not count.
+        heavy_gone = [k for k, cpu in prev_snap.items()
+                      if k not in snap and cpu >= self.SUSPEND_HEAVY_EXIT_CPU_S]
+        if ratio >= self.SUSPEND_IDLE_CPU_RATIO or heavy_gone:
+            self._cpu_samples[session_id] = (now, snap)
             return "busy"
         self._cpu_samples.pop(session_id, None)
         with self.registry.lock_for(session.session_key):
+            # A prompt may have landed between the checks above and here.
+            st = read_state(session.id)
+            if st and st.get("status") in ("running", "tooluse"):
+                return "busy"
             session.suspend()
         return "suspended"
 

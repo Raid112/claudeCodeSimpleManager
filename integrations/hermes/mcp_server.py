@@ -443,8 +443,12 @@ class McpServer:
             headers={"Authorization": f"Bearer {self.gateway_token}",
                      "Content-Type": "application/json"},
         )
+        # A prompt to a suspended tab waits for the tab to wake (claude --resume and
+        # the mod's hello, up to ~31 s) before writing; 10 s would report a failure
+        # for a prompt that does get written.
+        timeout = 60 if path.endswith("/prompt") else 10
         try:
-            with urllib.request.urlopen(request, timeout=10) as response:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
                 return response.status, json.loads(response.read())
         except urllib.error.HTTPError as exc:
             try:

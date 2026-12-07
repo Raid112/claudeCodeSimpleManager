@@ -78,8 +78,17 @@ def main() -> int:
     original_winpty = pm.winpty
     pm.winpty = _FakeWinptyModule
     cpu = {"value": 0.0}
-    original_cpu = PtySession.cpu_seconds
-    PtySession.cpu_seconds = lambda self: None if self.pty is None else cpu["value"]
+    original_cpu = PtySession.cpu_snapshot
+
+    # One long-lived process (pid 1) carrying cpu["value"], plus cpu["extra"] processes.
+    def fake_snapshot(self):
+        if self.pty is None:
+            return None
+        snap = {(1, 1.0): cpu["value"]}
+        snap.update(cpu.get("extra", {}))
+        return snap
+
+    PtySession.cpu_snapshot = fake_snapshot
     try:
         mgr = PtyManager()
         sid = "11111111-2222-3333-4444-555555555555"
@@ -139,10 +148,41 @@ def main() -> int:
               mgr.suspend_session(s.id, now=t0 + 1000 + mgr.SUSPEND_SAMPLE_MAX_AGE_S + 1) == "measuring")
 
         # 6. CPU that cannot be measured counts as busy
-        PtySession.cpu_seconds = lambda self: None
+        PtySession.cpu_snapshot = lambda self: None
         mgr._cpu_samples.clear()
         check("unmeasurable CPU -> busy", mgr.suspend_session(s.id, now=t0 + 5000) == "busy")
-        PtySession.cpu_seconds = lambda self: None if self.pty is None else cpu["value"]
+        PtySession.cpu_snapshot = fake_snapshot
+
+        # 6b. a heavy child (test host) exiting inside the window must not look idle
+        mgr._cpu_samples.clear()
+        cpu["value"] = 100.0
+        cpu["extra"] = {(2, 2.0): 300.0}          # testhost with 300 s of CPU
+        check("sample with testhost -> measuring",
+              mgr.suspend_session(s.id, now=t0 + 6000) == "measuring")
+        cpu["extra"] = {}                          # testhost exited; survivor idle
+        check("heavy child exited in window -> busy",
+              mgr.suspend_session(s.id, now=t0 + 6061) == "busy")
+        check("busy tab still has its process", s.suspended is False)
+        # a light helper (git) that came and went does not block
+        mgr._cpu_samples[s.id] = (t0 + 6200, {(1, 1.0): 100.0, (3, 3.0): 0.1})
+        check("light helper gone -> suspended",
+              mgr.suspend_session(s.id, now=t0 + 6261) == "suspended")
+        mgr.wake_session(s.id)
+        # a process spawned inside the window counts in full
+        mgr._cpu_samples[s.id] = (t0 + 7000, {(1, 1.0): 100.0})
+        cpu["extra"] = {(4, 4.0): 30.0}            # compiler started and burned 30 s
+        check("new busy process -> busy", mgr.suspend_session(s.id, now=t0 + 7061) == "busy")
+        cpu["extra"] = {}
+        # prompt landing between the checks and the kill
+        mgr._cpu_samples[s.id] = (t0 + 8000, {(1, 1.0): 100.0})
+        def racing_lock(key, _orig=mgr.registry.lock_for):
+            write_event(sid, "UserPromptSubmit", tab_id=s.id, session_key=s.session_key)
+            return _orig(key)
+        mgr.registry.lock_for = racing_lock
+        check("prompt racing the kill -> busy", mgr.suspend_session(s.id, now=t0 + 8061) == "busy")
+        del mgr.registry.lock_for
+        check("raced tab keeps its process", s.suspended is False)
+        write_event(sid, "Stop", tab_id=s.id, session_key=s.session_key)
 
         # 7. tabs that cannot resume as themselves are never suspended
         ps = mgr.create_session("g", str(tmp), terminal_type="powershell", suspended=True)
