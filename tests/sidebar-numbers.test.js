@@ -2,8 +2,8 @@
  * Tests for the short task numbers (CM-n) and the "closed behind the app's back" diff in
  * web/js/sidebar.js, plain node asserts. Run: node tests/sidebar-numbers.test.js
  *
- * The numbering must match terminal/work_items.task_numbers (same fixture as
- * tests/work_items_check.py, section 20): active by sort_order first, waiting after.
+ * The number is stored on the item (terminal/work_items: assigned once, never shifts); the
+ * sidebar only reads it, for open items.
  */
 
 const assert = require('assert');
@@ -13,15 +13,14 @@ const { wiTaskNumbers, wiNewlyDoneIds, Sidebar } = require(path.join(__dirname, 
 
 const it = (id, order, state = 'active', extra = {}) =>
     ({ id, sort_order: order, workflow_state: state, done: false, ...extra });
-const pool = [it('wi_a', 3000), it('wi_w', 500, 'waiting'), it('wi_b', 1000),
-    it('wi_d', 100, 'active', { done: true }), it('wi_m', 50, 'active', { merged_into: 'wi_a' }),
-    it('wi_w2', 900, 'waiting')];
+const pool = [it('wi_a', 3000, 'active', { number: 7 }), it('wi_w', 500, 'waiting', { number: 2 }),
+    it('wi_b', 1000, 'active', { number: 9 }), it('wi_d', 100, 'active', { done: true, number: 1 }),
+    it('wi_m', 50, 'active', { merged_into: 'wi_a', number: 3 }), it('wi_x', 900)];
 
-assert.deepStrictEqual(wiTaskNumbers(pool), { wi_b: 1, wi_a: 2, wi_w: 3, wi_w2: 4 },
-    'active first by sort_order, waiting continue; done and merged get none');
+assert.deepStrictEqual(wiTaskNumbers(pool), { wi_a: 7, wi_w: 2, wi_b: 9 },
+    'the stored number of each open item; done, merged and unnumbered get none');
 assert.deepStrictEqual(wiTaskNumbers([]), {});
 assert.deepStrictEqual(wiTaskNumbers(undefined), {});
-assert.deepStrictEqual(pool.map(x => 'number' in x), pool.map(() => false), 'the input is not mutated');
 
 const sb = Object.create(Sidebar.prototype);
 assert.strictEqual(sb._numChip(4), '<span class="wi-num" title="diga \'CM-4\' ou \'tarefa 4\' para o Claude">CM-4</span>');

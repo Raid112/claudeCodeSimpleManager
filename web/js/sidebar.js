@@ -34,17 +34,12 @@ function wiPartitionWorkItems(items) {
     };
 }
 
-/** Short task numbers, the same sequence as terminal/work_items.task_numbers: open items only,
- * active ones 1..N by sort_order, waiting ones continue at N+1. Plain object id -> number. */
+/** Short task numbers of the open items: the number stored on each item by
+ * terminal/work_items (assigned once, never shifts). Plain object id -> number. */
 function wiTaskNumbers(items) {
-    const bySort = (a, b) => (a.sort_order || 0) - (b.sort_order || 0);
-    const open = (items || []).filter(it => !it.done && !it.merged_into);
-    const ordered = [
-        ...open.filter(it => it.workflow_state !== 'waiting').sort(bySort),
-        ...open.filter(it => it.workflow_state === 'waiting').sort(bySort),
-    ];
     const out = {};
-    ordered.forEach((it, i) => { out[it.id] = i + 1; });
+    (items || []).filter(it => !it.done && !it.merged_into && Number.isInteger(it.number))
+        .forEach(it => { out[it.id] = it.number; });
     return out;
 }
 

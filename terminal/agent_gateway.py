@@ -711,8 +711,8 @@ class AgentGateway:
         refresh (web/js/app.js, as when the button is clicked). `done` on a done
         item is a no-op; `active` on a done item reopens it; `waiting` on a done
         item is refused. `work_item_id` is the wi_ id or a short number ("CM-4",
-        "4"), resolved here and journaled as the id, so a replay cannot land on
-        another task after the numbers shift. Idempotent per ``request_id``.
+        "4"; numbers are stored and never reused), resolved here and journaled as the
+        id. Idempotent per ``request_id``.
         """
         payload = self._read_json_body(handler)
         if payload is None:
@@ -1212,7 +1212,7 @@ class AgentGateway:
         allowed = {
             "id", "source", "external_key", "external_url", "title", "status", "duedate",
             "duedate_has_time", "person", "sort_order", "done", "workflow_state",
-            "waiting_since", "woke_at", "woke_by", "created_at", "closed_at",
+            "waiting_since", "woke_at", "woke_by", "created_at", "closed_at", "jira_key",
         }
         numbers = task_numbers([it for it in store.get("items", []) if isinstance(it, dict)])
         out = []

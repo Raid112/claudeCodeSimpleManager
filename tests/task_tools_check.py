@@ -268,9 +268,9 @@ def main() -> int:
         # ---- 7. numbers, refs, complete/reopen ----
         listing, _ = call("list_tasks")
         open_tasks = listing["tasks"]
-        check("7 every open task carries number and ref, unique and gapless",
-              [t["number"] for t in open_tasks] == list(range(1, len(open_tasks) + 1)
-              ) and all(t["ref"] == f"CM-{t['number']}" for t in open_tasks), open_tasks)
+        check("7 every open task carries number and ref, unique",
+              len({t["number"] for t in open_tasks}) == len(open_tasks)
+              and all(t["ref"] == f"CM-{t['number']}" for t in open_tasks), open_tasks)
         check("7 the numbering note says how numbers behave", "numbering" in listing and "CM-" in listing["numbering"])
         first, second = open_tasks[0], open_tasks[1]
         work_items.set_waiting(first["id"], True)
@@ -278,11 +278,11 @@ def main() -> int:
         by_id = {t["id"]: t for t in listing["tasks"]}
         actives = [t for t in listing["tasks"] if t["state"] == "active"]
         waiting = [t for t in listing["tasks"] if t["state"] == "waiting"]
-        check("7 waiting tasks continue the sequence after the active ones",
-              by_id[first["id"]]["number"] == len(actives) + 1 and waiting[0]["number"] == len(actives) + 1,
+        check("7 parking a task does not change any number",
+              all(by_id[t["id"]]["number"] == t["number"] for t in open_tasks),
               [(t["ref"], t["state"]) for t in listing["tasks"]])
-        check("7 position stays an active-only field and equals number there",
-              all(t["position"] == t["number"] for t in actives) and "position" not in waiting[0])
+        check("7 position stays an active-only field, 1..N in priority order",
+              [t["position"] for t in actives] == list(range(1, len(actives) + 1)) and "position" not in waiting[0])
         work_items.set_waiting(first["id"], False)
 
         renamed, err = call("update_task", {"id": second["ref"], "description": "pelo número"})
@@ -302,19 +302,31 @@ def main() -> int:
               not err and again["task"]["state"] == "done" and again.get("changed") is False, again)
         log = [r for r in work_items.read_work_log() if r.get("kind") == "complete" and r.get("wi") == second["id"]]
         check("7 completion is logged once", len(log) == 1, log)
-        check("7 a done task has no number", "number" not in again["task"])
+        check("7 a done task keeps its number", again["task"].get("number") == second["number"], again)
         gone, err = call("complete_task", {"id": "CM-99"})
         check("7 an unknown number is a refusal that names list_tasks", err and "list_tasks" in gone["error"], gone)
         check("7 DS-4 is not read as a number", call("complete_task", {"id": "DS-4"})[1] is True)
         reopened, err = call("reopen_task", {"id": second["id"]})
         stored = next(i for i in work_items.list_items() if i["id"] == second["id"])
-        check("7 reopen_task needs the wi_ id and brings it back active with a number",
+        check("7 reopen_task brings it back active with the same number",
               not err and stored["done"] is False and reopened["task"]["state"] == "active"
-              and reopened["task"]["number"] >= 1, reopened)
+              and reopened["task"]["number"] == second["number"], reopened)
         check("7 reopen on a task that is not done is refused",
               call("reopen_task", {"id": second["id"]})[1] is True)
-        check("7 reopen_task does not take a number (done tasks have none)",
-              call("reopen_task", {"id": "CM-1"})[1] is True)
+        call("complete_task", {"id": second["id"]})
+        by_ref, err = call("reopen_task", {"id": second["ref"]})
+        check("7 reopen_task takes CM-n", not err and by_ref["task"]["id"] == second["id"], by_ref)
+
+        # ---- 7b. jira: the issue a manual task is the work, or a step, of ----
+        made, err = call("create_task", {"title": "papel Partner", "jira": "ds-491"})
+        check("7b create_task stores jira and list shows it as key",
+              not err and made["task"].get("key") == "DS-491", made)
+        cleared, err = call("update_task", {"id": made["task"]["ref"], "jira": ""})
+        check("7b update_task with an empty jira clears it", not err and "key" not in cleared["task"], cleared)
+        set_again, err = call("update_task", {"id": made["task"]["id"], "jira": "DS-716"})
+        check("7b update_task sets jira alone", not err and set_again["task"].get("key") == "DS-716", set_again)
+        refused, err = call("update_task", {"id": made["task"]["id"], "jira": "https://x/browse/DS-1"})
+        check("7b a value that is not a Jira key is refused", err and "Jira key" in refused["error"], refused)
         check("7 tools/list now has five tools",
               [t["name"] for t in rpc("tools/list")["result"]["tools"]]
               == ["list_tasks", "create_task", "update_task", "complete_task", "reopen_task"])

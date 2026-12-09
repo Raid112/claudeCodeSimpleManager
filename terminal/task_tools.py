@@ -44,15 +44,16 @@ INSTRUCTIONS = (
     "register or note a task there, or to leave a follow-up for later; call list_tasks "
     "first when a similar task may already exist. Write each description to be read "
     "later without this conversation: what has to be done, why, where (repo, file, "
-    "issue) and the next step. Every open task has a short number the user says out loud: "
+    "issue) and the next step. Every task has a short number the user says out loud: "
     "\"CM-4\" or \"tarefa 4\". Tools that take an `id` accept the wi_ id or that number."
 )
 
 NUMBERING = (
-    "Numbers are the user's short names, shown in the sidebar: active tasks are CM-1..CM-N in "
-    "priority order and waiting tasks continue at CM-(N+1). They shift when a task is completed, "
-    "reordered, parked or woken, so list_tasks again before acting on a number from earlier. "
-    "A done task has no number: use its wi_ id."
+    "Numbers are the user's short names, shown in the sidebar. A task gets its number when it is "
+    "created and keeps it for good (reordered, parked, completed or reopened), and numbers are "
+    "never reused, so CM-12 written in a plan or a doc still names the same task later. The number "
+    "says nothing about priority: that is `position`. A task from before numbering that was "
+    "already done gets one when reopened."
 )
 
 ID_SCHEMA = {"type": ["string", "integer"], "description": "wi_ id, or the short number: \"CM-4\" or 4"}
@@ -68,8 +69,9 @@ TOOLS = [
             "launcher tabs linked to it with each tab's live status (`running`, `ready`, "
             "`tooluse`, `waiting`, `exited`). `this_tab_task_id` is the task this "
             "session's own tab is linked to. Done tasks are left out unless "
-            "`include_done` is true (the 20 closed last). Open tasks carry `number` and `ref` "
-            "(\"CM-4\"): the short name the user says out loud; see `numbering` in the answer."
+            "`include_done` is true (the 20 closed last). Tasks carry `number` and `ref` "
+            "(\"CM-4\"): the short name the user says out loud; see `numbering` in the answer. "
+            "`key` is the Jira issue of the task (its own for a Jira task, `jira` for a manual one)."
         ),
         "inputSchema": {
             "type": "object",
@@ -86,7 +88,7 @@ TOOLS = [
             "conversation. An open task with the same title is returned instead of a "
             "duplicate (`created: false`). `link_this_tab: true` also moves this "
             "session's tab under the new task; leave it out for a follow-up to pick up "
-            "later."
+            "later. `jira`: see its schema."
         ),
         "inputSchema": {
             "type": "object",
@@ -94,6 +96,7 @@ TOOLS = [
                 "title": {"type": "string", "minLength": 1, "maxLength": TITLE_MAX},
                 "description": {"type": "string", "maxLength": work_items.DESCRIPTION_MAX},
                 "link_this_tab": {"type": "boolean"},
+                "jira": {"type": "string", "maxLength": 32, "description": "The Jira issue this task is the work, or a step, of (\"DS-491\"); the plan of the day joins the task to that issue and its dev-workflow feature by it. Not for an issue the task only mentions."},
             },
             "required": ["title"],
             "additionalProperties": False,
@@ -105,7 +108,7 @@ TOOLS = [
             "Change a task's title and/or description by id or number (`id` is the wi_ id, "
             "\"CM-4\" or 4; both come from list_tasks and create_task). `description` replaces the whole text; an empty string "
             "clears it. The title of a Jira task comes from Jira and cannot be changed "
-            "here."
+            "here. `jira` sets the issue of a manual task (an empty string clears it)."
         ),
         "inputSchema": {
             "type": "object",
@@ -113,6 +116,7 @@ TOOLS = [
                 "id": ID_SCHEMA,
                 "title": {"type": "string", "minLength": 1, "maxLength": TITLE_MAX},
                 "description": {"type": "string", "maxLength": work_items.DESCRIPTION_MAX},
+                "jira": {"type": "string", "maxLength": 32, "description": "The Jira issue this task is the work, or a step, of (\"DS-491\"); the plan of the day joins the task to that issue and its dev-workflow feature by it. Not for an issue the task only mentions."},
             },
             "required": ["id"],
             "additionalProperties": False,
@@ -138,12 +142,12 @@ TOOLS = [
         "name": "reopen_task",
         "description": (
             "Bring a done task back to the active list (at the end of the priority order). "
-            "`id` is the wi_ id from list_tasks with include_done: a done task has no number. "
+            "`id` is the wi_ id or the number (\"CM-4\"; a done task keeps its number). "
             "Tabs closed when it was completed are not reopened."
         ),
         "inputSchema": {
             "type": "object",
-            "properties": {"id": {"type": "string", "minLength": 1, "maxLength": 64}},
+            "properties": {"id": ID_SCHEMA},
             "required": ["id"],
             "additionalProperties": False,
         },
@@ -160,6 +164,19 @@ def _state_of(item: dict) -> str:
         return "done"
     return "waiting" if item.get("workflow_state") == "waiting" else "active"
 
+
+
+def _jira(args: dict) -> str | None:
+    """The `jira` argument as a clean Jira key; blank or absent is None."""
+    value = args.get("jira")
+    if value is None:
+        return None
+    if not isinstance(value, str) or len(value) > 32:
+        raise ToolError("jira must be a Jira key like \"DS-491\"")
+    try:
+        return work_items.clean_jira_key(value)
+    except ValueError:
+        raise ToolError(f"jira is not a Jira key: {value!r} (expected like \"DS-491\")")
 
 def _text(args: dict, key: str, limit: int, required: bool = False) -> str | None:
     """A string argument, trimmed. None when absent; ToolError when it is not usable."""
@@ -330,7 +347,7 @@ class TaskTools:
             "description": item.get("description"),
             "state": _state_of(item),
             "source": item.get("source"),
-            "key": item.get("external_key") if item.get("source") == "jira" else None,
+            "key": item.get("external_key") if item.get("source") == "jira" else item.get("jira_key"),
             "url": item.get("external_url"),
             "jira_status": item.get("status") if item.get("source") == "jira" else None,
             "due": item.get("duedate"),
@@ -363,19 +380,21 @@ class TaskTools:
         if include_done:
             closed = sorted((it for it in items if it.get("done")),
                             key=lambda it: it.get("closed_at") or 0, reverse=True)
-            tasks.extend(self._view(it) for it in closed[:DONE_LIMIT])
+            tasks.extend(self._view(it, numbers) for it in closed[:DONE_LIMIT])
         return {"tasks": tasks, "this_tab_task_id": own, "numbering": NUMBERING}
 
     def create_task(self, tab_id: str, args: dict) -> dict:
-        _only(args, ("title", "description", "link_this_tab"))
+        _only(args, ("title", "description", "link_this_tab", "jira"))
         title = _text(args, "title", TITLE_MAX, required=True)
         description = _text(args, "description", work_items.DESCRIPTION_MAX)
+        jira_key = _jira(args)
         link_tab = _flag(args, "link_this_tab")
         session = getattr(self.pty_manager, "sessions", {}).get(tab_id) if self.pty_manager else None
         created_by = {"kind": "claude_tab", "group": getattr(session, "group_name", None),
                       "session_key": getattr(session, "session_key", None)}
         item, created = work_items.new_item_once(
-            "manual", " ".join(title.split()), description=description, created_by=created_by)
+            "manual", " ".join(title.split()), description=description, created_by=created_by,
+            jira_key=jira_key)
         out = {"task": self._view(item, work_items.task_numbers(work_items.list_items())), "created": created}
         if link_tab:
             keys = self._link_keys(session) if session is not None else []
@@ -389,12 +408,14 @@ class TaskTools:
         return out
 
     def update_task(self, tab_id: str, args: dict) -> dict:
-        _only(args, ("id", "title", "description"))
+        _only(args, ("id", "title", "description", "jira"))
         wi_id = self._ref(args)
         title = _text(args, "title", TITLE_MAX)
         description = _text(args, "description", work_items.DESCRIPTION_MAX)
-        if title is None and description is None:
-            raise ToolError("give a title, a description or both")
+        jira_given = "jira" in args
+        jira_key = _jira(args)
+        if title is None and description is None and not jira_given:
+            raise ToolError("give a title, a description, a jira key or any of them")
         if title is not None and not title:
             raise ToolError("title must not be empty")
         item = work_items.resolve_ref(work_items.list_items(), wi_id)
@@ -407,6 +428,10 @@ class TaskTools:
             item = work_items.rename_item(wi_id, " ".join(title.split())) or item
         if description is not None:
             item = work_items.set_description(wi_id, description) or item
+        if jira_given:
+            if item.get("source") == "jira":
+                raise ToolError("a Jira task is that issue already; jira is for manual tasks")
+            item = work_items.set_jira_key(wi_id, jira_key) or item
         return {"task": self._view(item, work_items.task_numbers(work_items.list_items()))}
 
     def complete_task(self, tab_id: str, args: dict) -> dict:
@@ -416,21 +441,19 @@ class TaskTools:
         if item is None:
             raise ToolError(f"no task {ref}; call list_tasks for the ids and numbers")
         if item.get("done"):
-            return {"task": self._view(item), "changed": False}
+            return {"task": self._view(item, work_items.task_numbers(work_items.list_items())), "changed": False}
         work_items.complete_item(item["id"])
         item = next((it for it in work_items.list_items() if it.get("id") == item["id"]), item)
-        return {"task": self._view(item), "changed": True,
+        return {"task": self._view(item, work_items.task_numbers(work_items.list_items())), "changed": True,
                 "note": "the launcher closes this task's tabs within a few seconds (this session's "
                         "tab too, if it is linked to it); reopen_task brings the task back, not the tabs"}
 
     def reopen_task(self, tab_id: str, args: dict) -> dict:
         _only(args, ("id",))
         wi_id = self._ref(args)
-        item = next((it for it in work_items.list_items()
-                     if it.get("id") == wi_id and not it.get("merged_into")), None)
+        item = work_items.resolve_ref(work_items.list_items(), wi_id)
         if item is None:
-            raise ToolError(f"no task with id {wi_id}; done tasks have no number, "
-                            "use the wi_ id from list_tasks include_done")
+            raise ToolError(f"no task {wi_id}; call list_tasks with include_done for the ids and numbers")
         if not item.get("done"):
             raise ToolError("that task is not done")
         item = work_items.reopen_item(item["id"]) or item

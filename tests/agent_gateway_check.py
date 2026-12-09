@@ -78,7 +78,7 @@ class FakeWorkItems:
                 "id": "wi_1", "source": "teams", "title": "untrusted <script>alert(1)</script>",
                 "external_key": "teams:chat:msg", "external_url": "https://example.invalid/item",
                 "status": "open", "person": "Someone", "done": False, "archived": False,
-                "workflow_state": "active", "created_at": 1.0, "closed_at": None,
+                "workflow_state": "active", "created_at": 1.0, "closed_at": None, "number": 1,
             }],
             "session_links": {
                 "session-public-1": {"wi_id": "wi_1", "group_name": "Project",
@@ -388,9 +388,9 @@ def test_set_work_item_state_done_reopen_and_short_refs():
             data = base()
             data["items"][0]["sort_order"] = 1000.0
             data["items"].append({"id": "wi_2", "title": "second", "done": False, "workflow_state": "waiting",
-                                  "sort_order": 500.0})
+                                  "sort_order": 500.0, "number": 2, "jira_key": "DS-491"})
             data["items"].append({"id": "wi_old", "title": "closed", "done": True, "workflow_state": "active",
-                                  "sort_order": 10.0})
+                                  "sort_order": 10.0, "number": 3})
             return data
 
         store.load_store = with_more
@@ -399,8 +399,9 @@ def test_set_work_item_state_done_reopen_and_short_refs():
         listed = {i["id"]: i for i in body["items"]}
         assert listed["wi_1"]["number"] == 1 and listed["wi_1"]["ref"] == "CM-1", listed
         assert listed["wi_2"]["number"] == 2 and listed["wi_2"]["ref"] == "CM-2", listed
+        assert listed["wi_2"]["jira_key"] == "DS-491", listed
         status, body = request(gateway, "GET", "/v1/work-items?all=1", HERMES_OLD)
-        assert "number" not in {i["id"]: i for i in body["items"]}["wi_old"]
+        assert {i["id"]: i for i in body["items"]}["wi_old"]["ref"] == "CM-3", "a done item keeps its number"
         # done, addressed by number: resolved to the id, journaled, idempotent per request_id
         status, body = request(gateway, "POST", path, HERMES_OLD,
                                {"request_id": "d-1", "work_item_id": "CM-2", "state": "done"})
@@ -417,7 +418,7 @@ def test_set_work_item_state_done_reopen_and_short_refs():
         status, body = request(gateway, "POST", path, HERMES_OLD,
                                {"request_id": "d-3", "work_item_id": "wi_old", "state": "done"})
         assert status == 201 and store.completed == ["wi_2", "wi_1"], store.completed
-        # waiting on a done item stays refused; active on a done item reopens it (by id: done has no number)
+        # waiting on a done item stays refused; active on a done item reopens it
         assert request(gateway, "POST", path, HERMES_OLD,
                        {"request_id": "d-4", "work_item_id": "wi_old", "state": "waiting"})[0] == 409
         status, body = request(gateway, "POST", path, HERMES_OLD,

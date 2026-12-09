@@ -468,26 +468,62 @@ def main() -> int:
               code.co_varnames[:code.co_argcount][-1] == "description")
         check("19 Bridge expõe set_work_item_description", hasattr(Bridge, "set_work_item_description"))
 
-        # ---- 20. short task numbers (CM-n) ----
+        # ---- 20. task numbers (CM-n): stored once, never shift ----
         def _it(i, order, state="active", **kw):
             return {"id": i, "sort_order": order, "workflow_state": state, "done": False, **kw}
 
         pool = [_it("wi_a", 3000.0), _it("wi_w", 500.0, "waiting"), _it("wi_b", 1000.0),
                 _it("wi_d", 100.0, done=True), _it("wi_m", 50.0, merged_into="wi_a"),
                 _it("wi_w2", 900.0, "waiting")]
-        nums = work_items.task_numbers(pool)
-        check("20 active by sort_order take 1..N, waiting continue after them",
+        work_items.save_store({"version": work_items.SCHEMA_VERSION, "items": pool, "session_links": {}})
+        loaded = work_items.load_store()
+        nums = work_items.task_numbers(loaded["items"])
+        check("20 migration freezes the old order: active by sort_order 1..N, waiting after",
               nums == {"wi_b": 1, "wi_a": 2, "wi_w": 3, "wi_w2": 4}, nums)
-        check("20 done and merged items have no number", "wi_d" not in nums and "wi_m" not in nums)
+        check("20 migration: done and merged items get no number, next_number follows",
+              "wi_d" not in nums and "wi_m" not in nums and loaded["next_number"] == 5, loaded.get("next_number"))
+        check("20 migration is idempotent", work_items.task_numbers(work_items.load_store()["items"]) == nums)
         check("20 ref label", work_items.ref_label(4) == "CM-4")
-        by = lambda ref: (work_items.resolve_ref(pool, ref) or {}).get("id")
+        by = lambda ref: (work_items.resolve_ref(loaded["items"], ref) or {}).get("id")
         check("20 resolve: CM-3, cm4, 4, '4', ' CM-2 '",
               [by("CM-3"), by("cm4"), by(4), by("4"), by(" CM-2 ")] == ["wi_w", "wi_w2", "wi_w2", "wi_w2", "wi_a"])
         check("20 resolve: the item id still works, done items included by id",
               by("wi_a") == "wi_a" and by("wi_d") == "wi_d")
         check("20 resolve: no match for DS-4, CM-9, 0, CM-, True, None, a merged id",
               [by("DS-4"), by("CM-9"), by("0"), by("CM-"), by(True), by(None), by("wi_m")] == [None] * 7)
-        check("20 numbers are per call, not stored", all("number" not in i for i in pool))
+
+        work_items.save_store(loaded)
+        fresh = work_items.new_item("manual", "nova")
+        check("20 a new item takes next_number", fresh["number"] == 5, fresh.get("number"))
+        work_items.set_waiting("wi_b", True)
+        work_items.complete_item("wi_a")
+        after = work_items.task_numbers(work_items.load_store()["items"])
+        check("20 parking and completing shift nothing; a done item keeps its number",
+              after == {"wi_b": 1, "wi_a": 2, "wi_w": 3, "wi_w2": 4, fresh["id"]: 5}, after)
+        done_ref = (work_items.resolve_ref(work_items.list_items(), "CM-2") or {}).get("id")
+        check("20 a done item resolves by its number", done_ref == "wi_a", done_ref)
+        work_items.reopen_item("wi_a")
+        work_items.reopen_item("wi_d")
+        again = work_items.task_numbers(work_items.load_store()["items"])
+        check("20 reopen keeps the number; an old done item without one takes the next",
+              again.get("wi_a") == 2 and again.get("wi_d") == 6, again)
+        check("20 numbers are never reused", work_items.new_item("manual", "outra")["number"] == 7)
+
+        # ---- 21. jira_key: the Jira issue a manual task is the work (or a step) of ----
+        linked = work_items.new_item("manual", "papel Partner", jira_key=" ds-491 ")
+        check("21 new_item stores jira_key normalized", linked.get("jira_key") == "DS-491", linked.get("jira_key"))
+        check("21 set_jira_key replaces and clears",
+              work_items.set_jira_key(linked["id"], "PI-39")["jira_key"] == "PI-39"
+              and work_items.set_jira_key(linked["id"], "")["jira_key"] is None)
+        bad = []
+        for value in ("491", "DS 491", "DS-", "https://x/browse/DS-1"):
+            try:
+                work_items.set_jira_key(linked["id"], value)
+            except ValueError:
+                bad.append(value)
+        check("21 anything that is not a Jira key is refused", len(bad) == 4, bad)
+        check("21 a manual item without a key has jira_key None",
+              work_items.new_item("manual", "sem chave").get("jira_key") is None)
 
         print(f"\n{_passed} passed, {_failed} failed")
         return 1 if _failed else 0

@@ -132,6 +132,7 @@ def load_store() -> dict:
         it.setdefault("workflow_state", "active")
         it.setdefault("waiting_since", None)
         _migrate_item_archived(it)
+    _migrate_numbers(data)
     for entry in data["session_links"].values():
         # A link only ever got archived_before_waiting because set_waiting() used to
         # cascade onto links. Waiting is a render-time partition now, so restore the
@@ -175,9 +176,11 @@ def _find(store: dict, wi_id: str) -> dict | None:
 
 DESCRIPTION_MAX = 4000
 
-# Short numbers the user can say out loud ("CM-4", "tarefa 4"). Not stored: derived from
-# the list the sidebar shows, so they can never disagree with it.
+# Short numbers the user can say out loud ("CM-4", "tarefa 4"). Stored on the item when it is
+# created and never reused, so a number written in a plan or a doc keeps naming the same task
+# after it is reordered, parked, completed or reopened. Priority is sort_order, not the number.
 REF_PREFIX = "CM"
+JIRA_KEY_RE = re.compile(r"[A-Z][A-Z0-9]*-\d+")
 _REF_RE = re.compile(rf"(?:{REF_PREFIX}\s*-?\s*)?(\d{{1,6}})", re.IGNORECASE)
 
 
@@ -185,15 +188,44 @@ def _is_open(it) -> bool:
     return isinstance(it, dict) and not it.get("done") and not it.get("merged_into")
 
 
-def task_numbers(items: list[dict]) -> dict[str, int]:
-    """id -> short number for every OPEN item: the active ones 1..N in priority order
-    (sort_order, same as the sidebar's position), then the waiting ones continue at N+1.
-    One sequence, so a number never names two tasks. The numbers shift when a task is
-    completed, reordered, parked or woken; a done task has none."""
+def _positional_numbers(items: list[dict]) -> dict[str, int]:
+    """The numbering before numbers were stored: open items, active 1..N by sort_order, then
+    the waiting ones. Only the one-time migration uses it, so the numbers the user already
+    knows stay the same."""
     open_items = sorted((it for it in items if _is_open(it)), key=lambda it: it.get("sort_order", 0))
     ordered = ([it for it in open_items if it.get("workflow_state") != "waiting"]
                + [it for it in open_items if it.get("workflow_state") == "waiting"])
     return {it["id"]: n for n, it in enumerate(ordered, start=1)}
+
+
+def _migrate_numbers(store: dict) -> None:
+    """Give every open item a stored number. The first time (no next_number yet) the current
+    positional numbers are frozen; after that an open item without one (a done item from
+    before the migration, reopened) takes the next. Idempotent, so it lives in load_store()."""
+    items = [it for it in store["items"] if isinstance(it, dict) and not it.get("merged_into")]
+    if "next_number" not in store:
+        frozen = _positional_numbers(items)
+        for it in items:
+            if it["id"] in frozen:
+                it["number"] = frozen[it["id"]]
+        store["next_number"] = max(frozen.values(), default=0) + 1
+    for it in sorted((it for it in items if _is_open(it) and not isinstance(it.get("number"), int)),
+                     key=lambda it: it.get("sort_order", 0)):
+        _take_number(store, it)
+
+
+def _take_number(store: dict, it: dict) -> None:
+    if "next_number" not in store:  # a fresh store (no file yet) never went through load_store's migration
+        store["next_number"] = max(task_numbers(store["items"]).values(), default=0) + 1
+    it["number"] = store["next_number"]
+    store["next_number"] += 1
+
+
+def task_numbers(items: list[dict]) -> dict[str, int]:
+    """id -> stored short number, done items included (they keep theirs); merged items and
+    items without one are left out."""
+    return {it["id"]: it["number"] for it in items
+            if isinstance(it, dict) and not it.get("merged_into") and isinstance(it.get("number"), int)}
 
 
 def ref_label(number: int) -> str:
@@ -202,7 +234,7 @@ def ref_label(number: int) -> str:
 
 def resolve_ref(items: list[dict], ref) -> dict | None:
     """The item a caller means by `ref`: its wi_ id (done items included), or a short
-    number as "CM-4", "cm4", "4" or 4 (open items only). Anything else is None, so a Jira
+    number as "CM-4", "cm4", "4" or 4 (done items too). Anything else is None, so a Jira
     key like "DS-4" is never read as a number."""
     if isinstance(ref, bool) or not isinstance(ref, (str, int)):
         return None
@@ -233,12 +265,15 @@ def new_item(source: str, title: str, external_key: str | None = None,
              external_url: str | None = None, status: str | None = None,
              duedate: str | None = None, duedate_has_time: bool = False,
              person: str | None = None, ts: float | None = None,
-             description: str | None = None, created_by: dict | None = None) -> dict:
+             description: str | None = None, created_by: dict | None = None,
+             jira_key: str | None = None) -> dict:
     """Create a work item. For source=jira, seeds jira_last_seen so the first
     refresh never reports a false status/duedate change.
 
     `description` is free text shown under the title. `created_by` records who made
-    the item when it was not the user's own click (a Claude tab: terminal/task_tools.py)."""
+    the item when it was not the user's own click (a Claude tab: terminal/task_tools.py).
+    `jira_key` is the Jira issue a manual item is the work, or a step, of (clean_jira_key)."""
+    jira_key = clean_jira_key(jira_key)
     if ts is None:
         ts = time.time()
     store = load_store()
@@ -269,12 +304,14 @@ def new_item(source: str, title: str, external_key: str | None = None,
         "waiting_since": None,
         "created_at": ts,
         "closed_at": None,
+        "jira_key": jira_key,
         "jira_last_seen": (
             {"status": status, "duedate": duedate, "ts": ts} if source == "jira" else None
         ),
     }
     if created_by:
         item["created_by"] = created_by
+    _take_number(store, item)
     store["items"].append(item)
     save_store(store)
     detail = {"source": source, "key": external_key}
@@ -335,6 +372,36 @@ def set_description(wi_id: str, description: str | None) -> dict | None:
     return it
 
 
+def clean_jira_key(value) -> str | None:
+    """A Jira key ("DS-491"), trimmed and upper-cased; blank is None. Anything else raises
+    ValueError: a URL or a bare number is a mistake, not a key."""
+    if value is None:
+        return None
+    text = str(value).strip().upper()
+    if not text:
+        return None
+    if not JIRA_KEY_RE.fullmatch(text):
+        raise ValueError(f"not a Jira key: {value!r}")
+    return text
+
+
+@_serialized
+def set_jira_key(wi_id: str, key: str | None) -> dict | None:
+    """Set or clear (blank) the Jira issue a work item is the work of. Returns the updated
+    item, or None if not found."""
+    text = clean_jira_key(key)
+    store = load_store()
+    it = _find(store, wi_id)
+    if not it:
+        return None
+    if text == it.get("jira_key"):
+        return it
+    it["jira_key"] = text
+    save_store(store)
+    log_action("jira_key", wi=wi_id, detail={"key": text})
+    return it
+
+
 @_serialized
 def complete_item(wi_id: str, ts: float | None = None) -> None:
     if ts is None:
@@ -367,6 +434,8 @@ def reopen_item(wi_id: str, ts: float | None = None) -> dict | None:
     it["waiting_since"] = None
     it.pop("woke_at", None)
     it.pop("woke_by", None)
+    if not isinstance(it.get("number"), int):
+        _take_number(store, it)
     save_store(store)
     log_action("reopen", wi=wi_id, ts=ts)
     return it
