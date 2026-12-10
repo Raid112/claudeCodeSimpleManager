@@ -155,7 +155,8 @@ class TerminalInstance {
         // Create xterm.js terminal
         this.term = new Terminal({
             theme: TERMINAL_THEME,
-            fontFamily: "'Cascadia Code', 'Consolas', 'Courier New', monospace",
+            // web/fonts (theme.css @font-face). App.init espera ela carregar antes do restore.
+            fontFamily: "'OpenMono Nerd', 'Cascadia Code', 'Consolas', 'Courier New', monospace",
             fontSize: 14,
             cursorBlink: true,
             cursorStyle: 'bar',

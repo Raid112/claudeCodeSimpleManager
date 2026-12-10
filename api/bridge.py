@@ -18,6 +18,7 @@ from terminal import agent_decisions
 from terminal import agent_contracts
 from terminal import hermes_events
 from terminal import ui_log
+from terminal import recent_closed
 from terminal.agent_contracts import ACTION_SEND_PROMPT, EXECUTION_SENT, EXECUTION_UNKNOWN
 from terminal.input_protocol import InputProtocolError
 
@@ -39,7 +40,9 @@ _RETRYABLE_DISPATCH_REASONS = frozenset({
 })
 
 DEFAULT_LAYOUT = {"split_ratio": 0.6, "composer_collapsed": False,
-                  "sidebar_width": 260, "locked_wi_id": None}
+                  "sidebar_width": 260, "locked_wi_id": None,
+                  "sidebar_collapsed": False, "collapsed_sections": ["closed"]}
+_SIDEBAR_SECTIONS = {"doing", "queued", "waiting", "avulso", "nova", "closed"}
 
 
 def _load_config() -> dict:
@@ -254,8 +257,33 @@ class Bridge:
         if "locked_wi_id" in layout:
             wi = layout["locked_wi_id"]
             current["locked_wi_id"] = str(wi) if wi else None
+        if "sidebar_collapsed" in layout:
+            current["sidebar_collapsed"] = bool(layout["sidebar_collapsed"])
+        if "collapsed_sections" in layout:
+            secs = layout["collapsed_sections"] or []
+            current["collapsed_sections"] = sorted(
+                {str(s) for s in secs if str(s) in _SIDEBAR_SECTIONS}) if isinstance(secs, list) else []
         config["layout"] = current
         _save_config(config)
+
+    # ---------- fechados recentemente (terminal/recent_closed.py) ----------
+    def record_closed_tab(self, tab: dict) -> dict | None:
+        try:
+            return recent_closed.record(tab)
+        except Exception:  # noqa: BLE001 - best-effort: closing a tab never fails on this
+            return None
+
+    def list_closed_tabs(self) -> list:
+        try:
+            return recent_closed.list_tabs()
+        except Exception:  # noqa: BLE001
+            return []
+
+    def forget_closed_tab(self, rec_id: str) -> bool:
+        try:
+            return recent_closed.forget(rec_id)
+        except Exception:  # noqa: BLE001
+            return False
 
     def get_composer_history(self) -> list:
         config = _load_config()

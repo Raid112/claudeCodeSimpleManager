@@ -26,12 +26,36 @@ function wiWaitingElapsed(tsSeconds, nowMs = Date.now()) {
     return `${Math.floor(hours / 24)}d`;
 }
 
-function wiPartitionWorkItems(items) {
+/** Open items split by lifecycle. With `sessionsByItem` (wi_id -> live tabs), the active
+ * ones split again: `doing` has at least one live tab, `queued` has none. */
+function wiPartitionWorkItems(items, sessionsByItem = null) {
     const open = (items || []).filter(it => !it.done && !it.merged_into);
+    const active = open.filter(it => it.workflow_state !== 'waiting');
+    const hasTab = it => !!(sessionsByItem && (sessionsByItem[it.id] || []).length);
     return {
-        active: open.filter(it => it.workflow_state !== 'waiting'),
+        active,
         waiting: open.filter(it => it.workflow_state === 'waiting'),
+        doing: active.filter(hasTab),
+        queued: active.filter(it => !hasTab(it)),
     };
+}
+
+/** Done tasks and closed tabs of the last 24h, newest first, for "Fechados recentemente".
+ * A closed tab of a listed task rides under that task; the rest stand alone. */
+function wiRecentlyClosed(items, closedTabs, nowSec = Date.now() / 1000, windowSec = 86400) {
+    const cutoff = nowSec - windowSec;
+    const tasks = (items || [])
+        .filter(it => it.done && !it.merged_into && it.closed_at && it.closed_at >= cutoff)
+        .sort((a, b) => b.closed_at - a.closed_at)
+        .map(it => ({ item: it, tabs: [] }));
+    const byId = Object.fromEntries(tasks.map(t => [t.item.id, t]));
+    const loose = [];
+    for (const tab of (closedTabs || []).filter(t => t && t.closed_at >= cutoff)
+        .sort((a, b) => b.closed_at - a.closed_at)) {
+        if (tab.wi_id && byId[tab.wi_id]) byId[tab.wi_id].tabs.push(tab);
+        else loose.push(tab);
+    }
+    return { tasks, tabs: loose };
 }
 
 /** Short task numbers of the open items: the number stored on each item by
@@ -59,6 +83,19 @@ class Sidebar {
         this._terminalType = 'claude';
         this._moreGroups = false;             // "Nova aba" chips: show all vs favourites
         this._dragId = null;                  // work item id being dragged (reorder)
+    }
+
+    /** Collapsed section heads (`doing`, `queued`, `waiting`, `avulso`, `nova`, `closed`).
+     * Lives on the app (persisted in layout.collapsed_sections). */
+    _isCollapsed(key) {
+        const set = this.app.collapsedSections;
+        return !!(set && set.has(key));
+    }
+
+    /** Section head with a working caret. `extra` goes after the title (count, ＋). */
+    _secHead(key, title, extra = '', cls = '', attrs = '') {
+        const caret = this._isCollapsed(key) ? '▶' : '▼';
+        return `<div class="sec-head ${cls}" data-togglesec="${key}"${attrs}><span class="caret">${caret}</span>${title}${extra}</div>`;
     }
 
     // ---------- status / due helpers ----------
@@ -183,11 +220,10 @@ class Sidebar {
 
         const links = this.app.workItems.session_links || {};
         const allItems = this.app.workItems.items || [];
-        const partition = wiPartitionWorkItems(allItems);
-        const items = partition.active;
-        const waitingItems = partition.waiting;
+        const base = wiPartitionWorkItems(allItems);
+        const items = base.active;
+        const waitingItems = base.waiting;
         this._numbers = wiTaskNumbers(allItems);
-        items.sort((a, b) => (a.sort_order || 0) - (b.sort_order || 0));
         waitingItems.sort((a, b) => (a.sort_order || 0) - (b.sort_order || 0));
 
         // Group live sessions: linked to an ACTIVE (non-done) item vs avulso.
@@ -215,11 +251,20 @@ class Sidebar {
             }
         }
 
+        // Em andamento = task ativa com aba viva; na fila = sem aba. Abrir a primeira aba sobe
+        // a task, fechar a última desce. sort_order segue global (Hermes/MCP leem ele).
+        const bySort = (a, b) => (a.sort_order || 0) - (b.sort_order || 0);
+        const split = wiPartitionWorkItems(allItems, sessionsByItem);
+        const doing = split.doing.sort(bySort);
+        const queued = split.queued.sort(bySort);
+
         let html = '';
-        html += this._renderWorkSection(items, sessionsByItem);
+        html += this._renderWorkSection(doing, queued, sessionsByItem);
         html += this._renderWaiting(waitingItems, sessionsByWaiting);
         html += this._renderAvulso(avulso);
         html += this._renderNovaAba(groups);
+        html += this._renderRecentlyClosed(allItems);
+        this._renderRail(doing, sessionsByItem, waitingItems.length);
 
         // Same rule as TabBar.render: the 2 s poll skips an identical rebuild.
         if (opts.onlyIfChanged && html === this._lastHtml) return;
@@ -229,67 +274,84 @@ class Sidebar {
         this._bindEvents();
     }
 
-    _renderWorkSection(items, sessionsByItem) {
+    _renderWorkSection(doing, queued, sessionsByItem) {
+        let html = '';
+        if (doing.length) {
+            html += this._secHead('doing', 'Em andamento', `<span class="count">${doing.length}</span>`, 'doing-head',
+                ' title="tasks com aba aberta"');
+            if (!this._isCollapsed('doing')) {
+                doing.forEach((it, idx) => { html += this._renderWorkCard(it, idx, sessionsByItem[it.id] || [], 'doing'); });
+            }
+        }
         // ＋ depois do .count (que usa margin-left:auto) para o contador seguir alinhado à direita.
-        let html = `<div class="sec-head"><span class="caret">▼</span>Trabalho<span class="count">${items.length}</span>`
-                 + `<span class="sec-add" data-newwi="1" title="criar work item (issue, mensagem ou TODO) sem abrir aba">＋</span></div>`;
-        if (items.length === 0) {
+        // Item novo nasce sem aba, então o ＋ mora na fila.
+        html += this._secHead('queued', doing.length ? 'Na fila' : 'Trabalho',
+            `<span class="count">${queued.length}</span>`
+            + `<span class="sec-add" data-newwi="1" title="criar work item (issue, mensagem ou TODO) sem abrir aba">＋</span>`,
+            '', ' title="tasks sem aba aberta"');
+        if (this._isCollapsed('queued')) return html;
+        if (!doing.length && !queued.length) {
             html += `<div class="empty-hint">Crie um work item no ＋ ou vincule uma aba a uma issue, mensagem ou TODO</div>`;
             return html;
         }
-        items.forEach((it, idx) => {
-            const color = SRC_COLOR[it.source] || 'var(--t-todo)';
-            const sess = sessionsByItem[it.id] || [];
-            const statuses = sess.map(s => this._sessionStatus(s.ptyId));
-            const hasRunning = statuses.includes('running') || statuses.includes('tooluse');
-            const dot = this._itemDot(statuses);
-            const due = this._dueInfo(it);
-            const statusPill = it.source === 'jira' && it.status
-                ? `<span class="st">${this._esc(it.status)}</span>` : '';
-            const titleLine = this._esc(it.title);
-            // Voltou sozinho porque a pessoa respondeu — o card precisa dizer isso, senão o
-            // item reaparece na lista sem explicação. Some no primeiro clique (ack).
-            const woke = it.woke_at
-                ? `<span class="wi-woke" title="voltou porque responderam">↩ ${this._esc(it.woke_by || 'respondeu')}</span>`
-                : '';
+        queued.forEach((it, idx) => { html += this._renderWorkCard(it, idx, [], 'queued'); });
+        return html;
+    }
 
-            const isLocked = this.app.lockedWiId === it.id;
-            html += `<div class="wi ${hasRunning ? 'has-running' : ''} ${isLocked ? 'locked' : ''}" data-wi="${it.id}" draggable="true" style="--c:${color}">`;
-            html += `<div class="wi-top" data-lockwi="${it.id}" title="${isLocked ? 'clique para destravar (mostra todas as abas)' : 'clique para travar: só as abas deste item ficam expandidas'}">`;
-            html += `<span class="pri" title="arraste para repriorizar">${idx + 1}</span>`;
-            html += `<div class="wi-body">`;
-            html += `<div class="l1">${this._numChip((this._numbers || {})[it.id])}<span class="wi-key">${this._esc(this._keyLabel(it))}</span>${statusPill}${woke}`;
-            html += `<span class="due ${due.cls}">${due.txt}</span></div>`;
-            const renameAttr = (it.source === 'manual' || it.source === 'teams')
-                ? ` data-renamewi="${it.id}" title="duplo-clique para renomear"` : '';
-            html += `<div class="wi-title"${renameAttr}>${titleLine}</div>`;
-            html += this._descLine(it);
-            html += `</div><svg class="wi-wait" viewBox="0 0 20 20" title="aguardar resposta (some da barra, mantém o cache; volta sozinho quando responderem)" data-waitwi="${it.id}"><use href="#i-wait"/></svg>`;
-            html += `<svg class="wi-done" viewBox="0 0 20 20" title="concluir work item (fecha todas as abas dele)" data-complete="${it.id}"><use href="#i-check"/></svg>`;
-            html += `<span class="wi-dot ${dot}"></span></div>`;
+    _renderWorkCard(it, idx, sess, sec) {
+        let html = '';
+        const color = SRC_COLOR[it.source] || 'var(--t-todo)';
+        const statuses = sess.map(s => this._sessionStatus(s.ptyId));
+        const hasRunning = statuses.includes('running') || statuses.includes('tooluse');
+        const dot = this._itemDot(statuses);
+        const due = this._dueInfo(it);
+        const statusPill = it.source === 'jira' && it.status
+            ? `<span class="st">${this._esc(it.status)}</span>` : '';
+        const titleLine = this._esc(it.title);
+        // Voltou sozinho porque a pessoa respondeu — o card precisa dizer isso, senão o
+        // item reaparece na lista sem explicação. Some no primeiro clique (ack).
+        const woke = it.woke_at
+            ? `<span class="wi-woke" title="voltou porque responderam">↩ ${this._esc(it.woke_by || 'respondeu')}</span>`
+            : '';
 
-            for (const s of sess) {
-                const st = this._sessionStatus(s.ptyId);
-                const active = this.app.activeTerminalId === s.ptyId;
-                html += `<div class="sess ${active ? 'on' : ''}" data-id="${s.ptyId}">`;
-                html += `<span class="dot ${this._dotClass(st)}"></span>`;
-                html += `<span class="nm" data-id="${s.ptyId}">${this._esc(this.app.getDisplayName(s.ptyId))}</span>`;
-                html += this._cacheTimer(s.ptyId);
-                html += `</div>`;
-            }
-            const label = it.source === 'jira' ? '＋ nova aba nesta issue' : '＋ nova aba';
-            const addDesc = it.description ? ''
-                : `<span class="addDesc" data-adddesc="${it.id}" title="escrever uma descrição para este item">＋ descrição</span>`;
-            html += `<div class="addSess" data-additem="${it.id}">${label}${addDesc}</div>`;
+        const isLocked = this.app.lockedWiId === it.id;
+        html += `<div class="wi ${hasRunning ? 'has-running' : ''} ${isLocked ? 'locked' : ''}" data-wi="${it.id}" data-sec="${sec}" draggable="true" style="--c:${color}">`;
+        html += `<div class="wi-top" data-lockwi="${it.id}" title="${isLocked ? 'clique para destravar (mostra todas as abas)' : 'clique para travar: só as abas deste item ficam expandidas'}">`;
+        html += `<span class="pri" title="arraste para repriorizar">${idx + 1}</span>`;
+        html += `<div class="wi-body">`;
+        html += `<div class="l1">${this._numChip((this._numbers || {})[it.id])}<span class="wi-key">${this._esc(this._keyLabel(it))}</span>${statusPill}${woke}`;
+        html += `<span class="due ${due.cls}">${due.txt}</span></div>`;
+        const renameAttr = (it.source === 'manual' || it.source === 'teams')
+            ? ` data-renamewi="${it.id}" title="duplo-clique para renomear"` : '';
+        html += `<div class="wi-title"${renameAttr}>${titleLine}</div>`;
+        html += this._descLine(it);
+        html += `</div><svg class="wi-wait" viewBox="0 0 20 20" title="aguardar resposta (some da barra, mantém o cache; volta sozinho quando responderem)" data-waitwi="${it.id}"><use href="#i-wait"/></svg>`;
+        html += `<svg class="wi-done" viewBox="0 0 20 20" title="concluir work item (fecha todas as abas dele)" data-complete="${it.id}"><use href="#i-check"/></svg>`;
+        html += `<span class="wi-dot ${dot}"></span></div>`;
+
+        for (const s of sess) {
+            const st = this._sessionStatus(s.ptyId);
+            const active = this.app.activeTerminalId === s.ptyId;
+            html += `<div class="sess ${active ? 'on' : ''}" data-id="${s.ptyId}">`;
+            html += `<span class="dot ${this._dotClass(st)}"></span>`;
+            html += `<span class="nm" data-id="${s.ptyId}">${this._esc(this.app.getDisplayName(s.ptyId))}</span>`;
+            html += this._cacheTimer(s.ptyId);
             html += `</div>`;
-        });
+        }
+        const label = it.source === 'jira' ? '＋ nova aba nesta issue' : '＋ nova aba';
+        const addDesc = it.description ? ''
+            : `<span class="addDesc" data-adddesc="${it.id}" title="escrever uma descrição para este item">＋ descrição</span>`;
+        html += `<div class="addSess" data-additem="${it.id}">${label}${addDesc}</div>`;
+        html += `</div>`;
+
         return html;
     }
 
     _renderWaiting(items, sessionsByItem) {
         if (!items.length) return '';
-        let html = `<div class="sec-head waiting-head" title="respondi, a bola está com o outro lado">`
-            + `<span class="caret">◆</span>Aguardando<span class="count">${items.length}</span></div>`;
+        let html = this._secHead('waiting', 'Aguardando', `<span class="count">${items.length}</span>`, 'waiting-head',
+            ' title="respondi, a bola está com o outro lado"');
+        if (this._isCollapsed('waiting')) return html;
         for (const it of items) {
             const color = SRC_COLOR[it.source] || 'var(--t-todo)';
             const sess = sessionsByItem[it.id] || [];
@@ -324,7 +386,8 @@ class Sidebar {
 
     _renderAvulso(avulso) {
         if (avulso.length === 0) return '';
-        let html = `<div class="sec-head"><span class="caret">▼</span>Avulso<span class="count">${avulso.length}</span></div>`;
+        let html = this._secHead('avulso', 'Avulso', `<span class="count">${avulso.length}</span>`);
+        if (this._isCollapsed('avulso')) return html;
         html += `<div class="wi" style="--c:#2f2f38">`;
         avulso.forEach((s, i) => {
             const st = this._sessionStatus(s.ptyId);
@@ -347,7 +410,9 @@ class Sidebar {
         const fav = groups.filter(g => /clone/i.test(g.name));
         const rest = groups.filter(g => !/clone/i.test(g.name));
         const shown = this._moreGroups ? rest : rest.slice(0, 7);
-        let html = `<div class="sec-head"><span class="caret">▼</span>Nova aba</div><div class="chips">`;
+        let html = this._secHead('nova', 'Nova aba');
+        if (this._isCollapsed('nova')) return html;
+        html += `<div class="chips">`;
         for (const g of fav) {
             html += `<span class="chip fav" data-group="${this._esc(g.name)}" data-path="${this._esc(g.path)}">${this._esc(g.name)}</span>`;
         }
@@ -362,9 +427,79 @@ class Sidebar {
         return html;
     }
 
+    /** Done tasks and closed tabs of the last 24h. Collapsed by default (`closed` starts in
+     * collapsedSections); ↺ brings the task (and its tabs) or the tab back. */
+    _renderRecentlyClosed(allItems) {
+        const rc = wiRecentlyClosed(allItems, this.app.recentClosedTabs || []);
+        const total = rc.tasks.length + rc.tabs.length;
+        if (!total) return '';
+        let html = this._secHead('closed', 'Fechados recentemente', `<span class="count">${total}</span>`, 'closed-head',
+            ' title="últimas 24h: ↺ traz de volta"');
+        if (this._isCollapsed('closed')) return html;
+        html += `<div class="closed-list">`;
+        for (const { item: it, tabs } of rc.tasks) {
+            const n = Number.isInteger(it.number) ? `<span class="wi-num">CM-${it.number}</span>` : '';
+            const tabsTxt = tabs.length ? ` · ${tabs.length} aba${tabs.length === 1 ? '' : 's'}` : '';
+            html += `<div class="closed-row closed-task" title="${this._esc(it.title)}">`;
+            html += `<span class="closed-ico">✓</span>${n}<span class="closed-nm">${this._esc(it.title)}</span>`;
+            html += `<span class="closed-ago">${wiWaitingElapsed(it.closed_at)}${tabsTxt}</span>`;
+            html += `<span class="closed-revive" data-revivewi="${it.id}" title="reabrir a task${tabs.length ? ' e as abas dela' : ''}">↺</span></div>`;
+        }
+        for (const tab of rc.tabs) {
+            const nm = tab.custom_name || `${tab.group_name || '?'}`;
+            const fresh = !(tab.agent_session_id || tab.claude_session_id);
+            html += `<div class="closed-row closed-tab" title="${this._esc(`${nm} · ${tab.path || ''}${fresh ? ' (sem sessão: abre nova)' : ''}`)}">`;
+            html += `<span class="closed-ico">▢</span><span class="closed-nm">${this._esc(nm)}</span>`;
+            html += `<span class="closed-ago">${wiWaitingElapsed(tab.closed_at)}</span>`;
+            html += `<span class="closed-revive" data-revivetab="${this._esc(tab.id)}" title="reabrir a aba${fresh ? '' : ' (retoma a conversa)'}">↺</span></div>`;
+        }
+        html += `</div>`;
+        return html;
+    }
+
+    /** Collapsed sidebar: a thin rail with one dot per task in progress (click = its first
+     * tab) and the parked count. Its own node (#sidebar-rail), outside #sidebar-groups. */
+    _renderRail(doing, sessionsByItem, waitingCount) {
+        const rail = typeof document !== 'undefined' && document.getElementById('sidebar-rail-items');
+        if (!rail) return;
+        let html = '';
+        for (const it of doing) {
+            const sess = sessionsByItem[it.id] || [];
+            const dot = this._itemDot(sess.map(s => this._sessionStatus(s.ptyId)));
+            const n = (this._numbers || {})[it.id];
+            const label = `${n ? `CM-${n} ` : ''}${it.title || ''}`;
+            html += `<span class="rail-dot ${dot}" data-railtab="${sess[0] ? sess[0].ptyId : ''}" title="${this._esc(label)}"></span>`;
+        }
+        if (waitingCount) html += `<span class="rail-wait" title="${waitingCount} aguardando">${waitingCount}</span>`;
+        // Aprovação pendente do Hermes some junto com a lateral: o trilho avisa.
+        if (document.querySelector('#agent-approvals .agent-approval-card')) {
+            html += `<span class="rail-approval" title="aprovação pendente: expanda a lateral">!</span>`;
+        }
+        if (rail._lastHtml === html) return;
+        rail._lastHtml = html;
+        rail.innerHTML = html;
+        rail.querySelectorAll('.rail-dot[data-railtab]').forEach(el => el.addEventListener('click', () => {
+            if (el.dataset.railtab) this.app.switchToTerminal(el.dataset.railtab);
+        }));
+    }
+
     // ---------- events ----------
     _bindEvents() {
         const q = sel => this.container.querySelectorAll(sel);
+
+        // caret dos cabeçalhos: colapsa/expande a seção. Cliques no ＋ não contam.
+        q('.sec-head[data-togglesec]').forEach(el => el.addEventListener('click', (e) => {
+            if (e.target.closest('.sec-add')) return;
+            this.app.toggleSection(el.dataset.togglesec);
+        }));
+
+        // fechados recentemente: ↺
+        q('.closed-revive[data-revivewi]').forEach(el => el.addEventListener('click', (e) => {
+            e.stopPropagation(); this.app.reviveWorkItem(el.dataset.revivewi);
+        }));
+        q('.closed-revive[data-revivetab]').forEach(el => el.addEventListener('click', (e) => {
+            e.stopPropagation(); this.app.reviveTab(el.dataset.revivetab);
+        }));
 
         // switch to a session tab
         q('.sess[data-id]').forEach(el => el.addEventListener('click', (e) => {
@@ -460,6 +595,7 @@ class Sidebar {
         this.container.querySelectorAll('.wi[data-wi]').forEach(card => {
             card.addEventListener('dragstart', (e) => {
                 this._dragId = card.dataset.wi;
+                this._dragSec = card.dataset.sec || null;
                 e.dataTransfer.effectAllowed = 'move';
             });
             card.addEventListener('dragover', (e) => { e.preventDefault(); card.classList.add('drop-hint'); });
@@ -468,6 +604,8 @@ class Sidebar {
                 e.preventDefault(); card.classList.remove('drop-hint');
                 const targetId = card.dataset.wi;
                 if (!this._dragId || this._dragId === targetId) return;
+                // Só dentro da mesma seção: subir pra "em andamento" é abrir aba, não arrastar.
+                if (!this._dragSec || card.dataset.sec !== this._dragSec) { this._dragId = null; return; }
                 const ids = (this.app.workItems.items || []).filter(it => !it.done)
                     .sort((a, b) => (a.sort_order || 0) - (b.sort_order || 0)).map(it => it.id);
                 const from = ids.indexOf(this._dragId), to = ids.indexOf(targetId);
@@ -602,5 +740,5 @@ class Sidebar {
 }
 
 if (typeof module !== 'undefined' && module.exports) {
-    module.exports = { wiWaitingElapsed, wiPartitionWorkItems, wiTaskNumbers, wiNewlyDoneIds, Sidebar };
+    module.exports = { wiWaitingElapsed, wiPartitionWorkItems, wiRecentlyClosed, wiTaskNumbers, wiNewlyDoneIds, Sidebar };
 }

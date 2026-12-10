@@ -38,7 +38,7 @@ const items = [
     { id: 'wi_a', source: 'manual', title: 'com texto', description: 'detalhe <b>x</b>' },
     { id: 'wi_b', source: 'manual', title: 'sem texto' },
 ];
-const html = sb._renderWorkSection(items, {});
+const html = sb._renderWorkSection([], items, {});
 const cardA = html.slice(html.indexOf('data-wi="wi_a"'), html.indexOf('data-wi="wi_b"'));
 const cardB = html.slice(html.indexOf('data-wi="wi_b"'));
 assert.ok(cardA.includes('class="wi-desc"') && cardA.includes('detalhe &lt;b&gt;x&lt;/b&gt;'), 'card shows the description');

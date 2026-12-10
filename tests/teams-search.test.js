@@ -199,7 +199,7 @@ assert.deepEqual(
         { id: 'd', done: true },
         { id: 'm', merged_into: 'a' },
     ])).map(([k, v]) => [k, v.map(x => x.id)])),
-    { active: ['a'], waiting: ['w'] },
+    { active: ['a'], waiting: ['w'], doing: [], queued: ['a'] },
 );
 
 // ---------- integração leve: _rows() no segmento Mensagens ----------

@@ -107,6 +107,11 @@ class App {
         // Gaveta: id do work item travado (só as abas dele ficam expandidas). null = nada travado.
         this.lockedWiId = null;
         this.sidebarWidth = 260;
+        this.sidebarCollapsed = false;
+        // Cabeçalhos colapsados da sidebar (layout.collapsed_sections). "Fechados" começa fechado.
+        this.collapsedSections = new Set(['closed']);
+        // Abas fechadas nas últimas 24h (terminal/recent_closed.py), lidas no tick de 5s.
+        this.recentClosedTabs = [];
 
         this.sidebarEl = document.getElementById('sidebar-groups');
         this.tabBarEl = document.getElementById('tab-bar');
@@ -183,6 +188,120 @@ class App {
         }, 15000);
 
         this._bindSidebarResize();
+        const toggleBtn = document.getElementById('sidebar-toggle-btn');
+        if (toggleBtn) toggleBtn.addEventListener('click', () => this.setSidebarCollapsed(!this.sidebarCollapsed));
+        const railExpand = document.getElementById('sidebar-rail-expand');
+        if (railExpand) railExpand.addEventListener('click', () => this.setSidebarCollapsed(false));
+    }
+
+    // ---------- sidebar collapse ----------
+    /** Colapsada = trilho fino com um ponto por task em andamento (Sidebar._renderRail).
+     * Sem atalho de teclado: Ctrl+B é do Claude Code (manda o comando pro background). */
+    setSidebarCollapsed(collapsed, persist = true) {
+        this.sidebarCollapsed = !!collapsed;
+        const el = document.getElementById('sidebar');
+        if (el) el.classList.toggle('collapsed', this.sidebarCollapsed);
+        const btn = document.getElementById('sidebar-toggle-btn');
+        if (btn) btn.textContent = this.sidebarCollapsed ? '»' : '«';
+        requestAnimationFrame(() => this._fitActiveTerminal());
+        if (persist) {
+            try { window.pywebview.api.set_layout({ sidebar_collapsed: this.sidebarCollapsed }); } catch (e) {}
+        }
+    }
+
+    async toggleSection(key) {
+        if (this.collapsedSections.has(key)) this.collapsedSections.delete(key);
+        else this.collapsedSections.add(key);
+        await this.sidebar.render();
+        try { window.pywebview.api.set_layout({ collapsed_sections: [...this.collapsedSections] }); } catch (e) {}
+    }
+
+    // ---------- fechados recentemente ----------
+    async refreshClosedTabs() {
+        const api = window.pywebview && window.pywebview.api;
+        if (!api || typeof api.list_closed_tabs !== 'function') return false;   // app sem restart
+        let next;
+        try { next = await api.list_closed_tabs(); } catch (e) { return false; }
+        next = Array.isArray(next) ? next : [];
+        if (JSON.stringify(next) === JSON.stringify(this.recentClosedTabs)) return false;
+        this.recentClosedTabs = next;
+        return true;
+    }
+
+    /** O que precisa pra reabrir a aba depois: lido antes do delete em closeTerminal. */
+    _closedTabRecord(sessionId) {
+        const info = this.terminals[sessionId];
+        if (!info || info.terminalType === 'powershell') return null;
+        const link = this.linkOf(sessionId);
+        return {
+            group_name: info.groupName,
+            path: info.path,
+            terminal_type: info.terminalType || 'claude',
+            claude_session_id: info.claudeSessionId || null,
+            agent_session_id: info.agentSessionId || null,
+            session_key: info.sessionKey || null,
+            custom_name: info.customName || null,
+            wi_id: (link && link.wi_id) || null,
+            last_message_time: info.instance.lastUserMessageTime || null,
+        };
+    }
+
+    /** Reabre uma aba fechada: --resume pela sessão dela, mesmo nome, mesma task. Se a
+     * sessão já está aberta noutra aba, só vai pra ela. */
+    async reviveTab(recId, opts = {}) {
+        const rec = (this.recentClosedTabs || []).find(t => t.id === recId);
+        if (!rec) return null;
+        const api = window.pywebview.api;
+        const providerId = rec.agent_session_id || rec.claude_session_id || null;
+        const already = providerId && Object.keys(this.terminals).find(id => {
+            const i = this.terminals[id];
+            return i.agentSessionId === providerId || i.claudeSessionId === providerId;
+        });
+        let sessionId = already || null;
+        if (!sessionId) {
+            // Task aguardando: reabrir a aba é voltar a trabalhar nela.
+            const it = rec.wi_id && (this.workItems.items || []).find(x => x.id === rec.wi_id);
+            if (it && !it.done && it.workflow_state === 'waiting') await this.setWorkItemWaiting(it.id, false);
+            const before = new Set(Object.keys(this.terminals));
+            await this.openTerminal(rec.group_name, rec.path, false, rec.claude_session_id || null,
+                rec.terminal_type || null, providerId, rec.session_key || null);
+            sessionId = Object.keys(this.terminals).find(id => !before.has(id)) || null;
+            if (sessionId) {
+                const info = this.terminals[sessionId];
+                if (rec.custom_name) info.customName = rec.custom_name;
+                if (rec.last_message_time) info.instance.lastUserMessageTime = rec.last_message_time;
+                // O link sobrevive ao fechar (session_links não é limpo), então a aba
+                // normalmente já volta ligada. Só religa quando ele sumiu.
+                const open = it && !it.done && !it.merged_into;
+                if (open && !this.linkOf(sessionId)) await this.linkSessionToItem(sessionId, it.id);
+            }
+        }
+        try { await api.forget_closed_tab(recId); } catch (e) {}
+        await this.refreshClosedTabs();
+        if (!opts.quiet) {
+            if (sessionId) this.switchToTerminal(sessionId);
+            this.tabBar.render();
+            await this.sidebar.render();
+            this._saveSessions();
+        }
+        if (typeof UiLog !== 'undefined') UiLog.push('tab.revive', { rec: recId, session: sessionId, reused: !!already });
+        return sessionId;
+    }
+
+    /** Reabre uma task concluída e as abas dela que fecharam nas últimas 24h. A task volta
+     * antes das abas: aba aberta antes cairia em Avulso. */
+    async reviveWorkItem(wiId) {
+        const tabs = (this.recentClosedTabs || []).filter(t => t.wi_id === wiId);
+        await this.reopenWorkItem(wiId);
+        let first = null;
+        for (const t of tabs) {
+            const id = await this.reviveTab(t.id, { quiet: true });
+            if (!first && id) first = id;
+        }
+        if (first) this.switchToTerminal(first);
+        this.tabBar.render();
+        await this.sidebar.render();
+        this._saveSessions();
     }
 
     // ---------- sidebar resize ----------
@@ -242,6 +361,8 @@ class App {
                 this.splitter.setCollapsed(!!layout.composer_collapsed);
                 this.setSidebarWidth(layout.sidebar_width || 260);
                 this.lockedWiId = layout.locked_wi_id || null;
+                if (Array.isArray(layout.collapsed_sections)) this.collapsedSections = new Set(layout.collapsed_sections);
+                this.setSidebarCollapsed(!!layout.sidebar_collapsed, false);
             }
         } catch (e) { /* defaults remain */ }
 
@@ -249,9 +370,13 @@ class App {
         try {
             this.workItems = await window.pywebview.api.list_work_items();
         } catch (e) { /* empty default remains */ }
+        await this.refreshClosedTabs();
 
         await this.sidebar.render();
         this._updateWelcome();
+
+        // xterm mede a célula no open: abrir antes da fonte carregar fixa a métrica do fallback.
+        await this._fontsReady();
 
         // Restore previous sessions
         await this._restoreSessions();
@@ -267,9 +392,20 @@ class App {
             // muda sem clique. Com um editor aberto (renomear, descrição) o redesenho espera
             // o próximo tick. Olha o DOM, não uma flag: sem editor na tela, nada segura.
             if (document.querySelector('.wi-desc-input, .sidebar-rename-input, .tab-rename-input')) return;
-            await this.refreshWorkItems();
+            const items = await this.refreshWorkItems();
+            // refreshWorkItems já redesenhou se o snapshot mudou; senão, só a lista de fechados.
+            if (await this.refreshClosedTabs() && !items) await this.sidebar.render();
             await this._reconcileSuspension();
         }, 5000);
+    }
+
+    /** OpenMono Nerd (web/fonts) carregada antes do primeiro terminal. Teto de 3s: sem a
+     * fonte o app abre com o fallback, não trava. */
+    async _fontsReady() {
+        if (typeof document === 'undefined' || !document.fonts || !document.fonts.load) return;
+        const want = Promise.all(['14px', 'bold 14px', 'italic 14px']
+            .map(s => document.fonts.load(`${s} "OpenMono Nerd"`))).catch(() => {});
+        await Promise.race([want, new Promise(r => setTimeout(r, 3000))]);
     }
 
     /** Parked task's tab off screen → ask the backend to suspend it (it says no while the
@@ -417,6 +553,11 @@ class App {
         const info = this.terminals[sessionId];
         if (!info || info._closing) return;
         info._closing = true;   // the 5s refresh and completeWorkItem can both ask for the same tab
+        // "Fechados recentemente": registra antes de matar, enquanto o link e os ids existem.
+        const closedRec = this._closedTabRecord(sessionId);
+        if (closedRec && typeof window.pywebview.api.record_closed_tab === 'function') {
+            try { await window.pywebview.api.record_closed_tab(closedRec); } catch (e) {}
+        }
 
         // Dispose xterm + close WS
         info.instance.dispose();
@@ -436,6 +577,7 @@ class App {
             this._clearActive();
         }
 
+        await this.refreshClosedTabs();
         await this.sidebar.render();
         this._saveSessions();
     }

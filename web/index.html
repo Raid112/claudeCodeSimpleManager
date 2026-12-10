@@ -27,6 +27,7 @@
 
     <!-- Title Bar -->
     <div class="title-bar">
+        <span class="titlebar-daily sidebar-toggle" id="sidebar-toggle-btn" title="recolher/expandir a lateral">«</span>
         <h1>⚡ Claude Code Launcher</h1>
         <span class="titlebar-daily" id="reload-sessions-btn" title="Recarregar sessões abertas externamente">↻ reload</span>
         <span class="titlebar-daily" id="soft-reload-btn" title="Soft reload: código Python novo do gateway/Hermes/task tools sem derrubar as abas">⚡ soft</span>
@@ -40,6 +41,11 @@
         <!-- Sidebar -->
         <div class="sidebar" id="sidebar">
             <div class="sidebar-groups" id="sidebar-groups"></div>
+            <!-- Lateral recolhida: trilho com um ponto por task em andamento (Sidebar._renderRail). -->
+            <div class="sidebar-rail" id="sidebar-rail">
+                <span class="rail-expand" id="sidebar-rail-expand" title="expandir a lateral">»</span>
+                <div class="sidebar-rail-items" id="sidebar-rail-items"></div>
+            </div>
             <section class="agent-approvals" id="agent-approvals"></section>
             <div class="sidebar-footer"></div>
             <!-- Fora de #sidebar-groups de propósito: aquele nó é reescrito inteiro a cada 2s
