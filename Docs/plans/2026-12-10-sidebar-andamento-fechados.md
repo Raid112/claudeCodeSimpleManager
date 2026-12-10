@@ -64,6 +64,16 @@ O `closeTerminal` do front monta o registro (já tem tudo em `this.terminals[id]
 - xterm mede a largura da célula quando abre: esperar `document.fonts.load('13px "OpenMono Nerd"')` antes do primeiro `term.open`/fit, senão a grade fica com a métrica do fallback até o próximo resize.
 - Os glifos Nerd (ícones do prompt) passam a renderizar no terminal, que hoje viram quadrado.
 
+## Checklist depois do restart (não testado no app: só testes unitários)
+
+1. Barra de título: « recolhe a lateral num trilho com pontos; » expande; reiniciar mantém o estado.
+2. Task com aba aparece em "Em andamento"; fechar a última aba manda pra "Na fila".
+3. Arrastar card dentro da seção reordena; soltar na outra seção não faz nada.
+4. ▼ de cada seção colapsa e sobrevive ao restart.
+5. Fechar uma aba com conversa: aparece em "Fechados recentemente"; ↺ volta com a conversa e ligada à task.
+6. Concluir uma task: aparece com "N abas"; ↺ reabre a task e as abas.
+7. Fonte: terminal e lateral em OpenMono Nerd. Se parecer Cascadia, procure `font.ready` no `logs/ui-*.jsonl` (ok=false = não carregou).
+
 ## Ordem de execução
 
 1. Partição em andamento/fila (só web, F5 não serve: reabrir o app).

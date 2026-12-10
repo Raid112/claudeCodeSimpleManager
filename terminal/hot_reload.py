@@ -31,6 +31,7 @@ RELOADABLE = [
     "terminal.agent_contracts",
     "terminal.agent_decisions",
     "terminal.work_items",
+    "terminal.recent_closed",
     "terminal.agent_sources",
     "terminal.secrets_store",
     "terminal.jira_client",

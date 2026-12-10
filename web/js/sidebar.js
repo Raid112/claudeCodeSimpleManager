@@ -447,7 +447,8 @@ class Sidebar {
         }
         for (const tab of rc.tabs) {
             const nm = tab.custom_name || `${tab.group_name || '?'}`;
-            const fresh = !(tab.agent_session_id || tab.claude_session_id);
+            const fresh = !(tab.agent_session_id || tab.claude_session_id)
+                || ((tab.terminal_type || 'claude') === 'claude' && !tab.last_message_time);
             html += `<div class="closed-row closed-tab" title="${this._esc(`${nm} · ${tab.path || ''}${fresh ? ' (sem sessão: abre nova)' : ''}`)}">`;
             html += `<span class="closed-ico">▢</span><span class="closed-nm">${this._esc(nm)}</span>`;
             html += `<span class="closed-ago">${wiWaitingElapsed(tab.closed_at)}</span>`;

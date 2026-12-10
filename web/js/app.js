@@ -252,7 +252,9 @@ class App {
         const rec = (this.recentClosedTabs || []).find(t => t.id === recId);
         if (!rec) return null;
         const api = window.pywebview.api;
-        const providerId = rec.agent_session_id || rec.claude_session_id || null;
+        // Aba claude sem nenhuma mensagem não tem transcript: --resume falharia. Abre nova.
+        const resumable = (rec.terminal_type || 'claude') !== 'claude' || !!rec.last_message_time;
+        const providerId = resumable ? (rec.agent_session_id || rec.claude_session_id || null) : null;
         const already = providerId && Object.keys(this.terminals).find(id => {
             const i = this.terminals[id];
             return i.agentSessionId === providerId || i.claudeSessionId === providerId;
@@ -263,8 +265,8 @@ class App {
             const it = rec.wi_id && (this.workItems.items || []).find(x => x.id === rec.wi_id);
             if (it && !it.done && it.workflow_state === 'waiting') await this.setWorkItemWaiting(it.id, false);
             const before = new Set(Object.keys(this.terminals));
-            await this.openTerminal(rec.group_name, rec.path, false, rec.claude_session_id || null,
-                rec.terminal_type || null, providerId, rec.session_key || null);
+            await this.openTerminal(rec.group_name, rec.path, false, resumable ? (rec.claude_session_id || null) : null,
+                rec.terminal_type || null, providerId, resumable ? (rec.session_key || null) : null);
             sessionId = Object.keys(this.terminals).find(id => !before.has(id)) || null;
             if (sessionId) {
                 const info = this.terminals[sessionId];
@@ -295,8 +297,11 @@ class App {
         await this.reopenWorkItem(wiId);
         let first = null;
         for (const t of tabs) {
-            const id = await this.reviveTab(t.id, { quiet: true });
-            if (!first && id) first = id;
+            // Uma aba que não volta não segura as outras nem o redesenho.
+            try {
+                const id = await this.reviveTab(t.id, { quiet: true });
+                if (!first && id) first = id;
+            } catch (e) { console.warn('reviveTab failed', t.id, e); }
         }
         if (first) this.switchToTerminal(first);
         this.tabBar.render();
@@ -406,6 +411,10 @@ class App {
         const want = Promise.all(['14px', 'bold 14px', 'italic 14px']
             .map(s => document.fonts.load(`${s} "OpenMono Nerd"`))).catch(() => {});
         await Promise.race([want, new Promise(r => setTimeout(r, 3000))]);
+        // Fallback é a Cascadia: falha de carga parece "nada mudou". O log responde.
+        let ok = false;
+        try { ok = document.fonts.check('14px "OpenMono Nerd"'); } catch (e) {}
+        if (typeof UiLog !== 'undefined') UiLog.push('font.ready', { family: 'OpenMono Nerd', ok });
     }
 
     /** Parked task's tab off screen → ask the backend to suspend it (it says no while the
