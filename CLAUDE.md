@@ -107,6 +107,12 @@ python tests/ui_log_check.py
 
 **Work-item lifecycle:** one field, `workflow_state ∈ {active, waiting}` plus `done`. There is NO item-level "archived" — it was a second name for `waiting`, and `load_store()` migrates it (`_migrate_item_archived`). `waiting` = "I answered, nothing is expected from me until they come back": the item's tabs stay alive but leave the tab bar, and `set_waiting` writes nothing onto `session_links`. Tabs have NO state of their own: every tab of a task follows the task (active → top tab bar, waiting → listed under the task in the sidebar, where clicking one resumes the whole task; done → all its tabs are closed by `app.completeWorkItem`). The old per-tab `link.archived` ("Abas escondidas") is gone and `load_store()` drops it. Unlinked tabs (Avulso) are just open or closed. A parked Teams item unparks itself: `Bridge.poll_wake` (called from `app.js`'s 5s tick, throttled to one Graph read per 120s) feeds `teams_graph.list_recent()` into `work_items.wake_on_reply()`, which unparks any item whose chat got a message from the other side after `waiting_since` and tags it `woke_by` (sidebar badge, cleared by `ack_work_item_wake`). It rides the frontend tick instead of a background thread on purpose: `save_store` rewrites the whole file, so an unattended timer could bury a change the user just made. Every mutator in `work_items.py` is `@_serialized` on one process-wide RLock for the same reason. Jira/manual parked items have no reply signal — they stay manual-unpark.
 
+## Git
+
+- **Trabalho é direto no `master`.** Nada de branch de feature: o `feat/claude-mod` virou um fork sem propósito e precisou de merge com 30 commits. Commit e push vão pro `master`.
+- **Ao começar uma tarefa, confira a branch** (`git branch --show-current`). Se não for `master`: avise o Caio, leve o que estiver na branch pro `master` (fast-forward/merge + push, com o ok dele) e siga no `master`.
+- Isto vale por cima da regra padrão do harness de criar branch antes de commitar no default.
+
 ## Key constraints
 
 - **Windows-only**: Uses pywinpty, PowerShell, VBS scripts. Not cross-platform.
