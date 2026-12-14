@@ -390,8 +390,10 @@ class PtyManager:
     """Manages all PTY sessions."""
 
     def __init__(self, hooks_settings_path: str = None, mod_bridge=None, mod_dir: str = None,
-                 hello_timeout_s: float = 30.0):
+                 hello_timeout_s: float = 30.0, sdk_options: dict | None = None):
         self.sessions: dict[str, PtySession] = {}
+        # Instância --sdk: abas claude viram terminal/sdk_session.SdkSession (None = PTY).
+        self.sdk_options = sdk_options
         self.hooks_settings_path = hooks_settings_path
         self.mod_bridge = mod_bridge
         self.mod_dir = mod_dir
@@ -435,6 +437,15 @@ class PtyManager:
                 # until the first hook fires.
             elif not continue_session:
                 claude_session_id = str(uuid.uuid4())  # fresh session, we own the id
+
+        if self.sdk_options is not None and terminal_type == "claude":
+            from terminal.sdk_session import SdkSession
+            session = SdkSession(session_id, group_name, path, claude_session_id=claude_session_id,
+                                 session_key=session_key, resume=resume, options=self.sdk_options,
+                                 mod_bridge=self.mod_bridge)
+            self.sessions[session_id] = session
+            self.registry.register(session)
+            return session
 
         codex_root = _codex_sessions_root()
         codex_before = set(codex_root.rglob("*.jsonl")) if terminal_type == "codex" and codex_root.exists() else set()
@@ -837,7 +848,8 @@ class PtyManager:
                     "state_ts": st.get("ts") if st else None,
                     "state_flags": {k: True for k in ("aborted", "error") if st and st.get(k)},
                     "mod_state": s.mod.state() if s.mod is not None else None,
-                    "usage": s.mod.usage if s.mod is not None else None,
+                    "usage": s.mod.usage if s.mod is not None else getattr(s, "usage", None),
+                    "sdk": getattr(s, "mode", "") == "sdk",
                 }
             )
         return result

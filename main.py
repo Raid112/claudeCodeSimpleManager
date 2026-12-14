@@ -64,6 +64,13 @@ def _run_hook_notify():
 if "--hook-notify" in sys.argv:
     _run_hook_notify()
 
+# Instância SDK (segundo atalho, ClaudeCodeLauncherSDK.vbs): abas claude rodam pelo Claude
+# Agent SDK em vez de TUI num PTY (Docs/plans/2026-12-14-cm-sdk.md). Uma instância por vez
+# (normal ou SDK), com o mesmo sessions.json: _ensure_single_instance.
+SDK_MODE = "--sdk" in sys.argv
+if SDK_MODE:
+    os.environ["CLAUDEMANAGER_INSTANCE"] = "sdk"
+
 
 import webview
 from terminal.pty_manager import PtyManager
@@ -99,7 +106,40 @@ def _patch_clipboard_permissions():
     EdgeChrome.on_webview_ready = patched_on_webview_ready
 
 
+WINDOW_TITLES = ("Claude Code Launcher", "Claude Code Launcher (SDK)")
+_INSTANCE_LOCK = None  # handle aberto pela vida do processo
+
+
+def _ensure_single_instance() -> bool:
+    """Uma instância por vez: as duas leem e gravam o mesmo sessions.json, e a mesma sessão
+    claude retomada em dois processos estraga o transcript. Lock de arquivo, mais a busca da
+    janela pelo título (pega uma instância antiga, de antes deste lock)."""
+    global _INSTANCE_LOCK
+    import ctypes
+    other = any(ctypes.windll.user32.FindWindowW(None, t) for t in WINDOW_TITLES)
+    if not other:
+        try:
+            import msvcrt
+            from terminal.hook_state import get_data_dir
+            fh = open(get_data_dir() / "instance.lock", "a+b")
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            _INSTANCE_LOCK = fh
+        except OSError:
+            other = True
+        except Exception:
+            pass  # sem lock não é motivo pra não abrir
+    if other:
+        ctypes.windll.user32.MessageBoxW(
+            None, "Já tem um Claude Code Launcher aberto (normal ou SDK). Feche ele e abra de novo.",
+            "Claude Code Launcher", 0x40)
+        return False
+    return True
+
+
 def main():
+    if not _ensure_single_instance():
+        return
     _patch_clipboard_permissions()
 
     # Generate the per-session hooks settings (points at this executable) and
@@ -146,7 +186,9 @@ def main():
     # Any failure here leaves every tab on the hooks path.
     mod_bridge, mod_dir, hello_timeout_s = None, None, 30.0
     claude_mod = _load_config().get("claude_mod") or {}
-    if claude_mod.get("enabled"):
+    # Na instância SDK o listener sobe sempre: é ele que serve as task tools (POST /mcp) pras
+    # abas SDK, passadas como mcp_servers (sdk_session._options). O mod em si não é carregado.
+    if claude_mod.get("enabled") or SDK_MODE:
         try:
             from terminal.mod_bridge import ModBridgeServer
             candidate = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mods", "claudemanager-bridge")
@@ -160,10 +202,18 @@ def main():
         except Exception as exc:
             print(f"Claude mod bridge unavailable; claude tabs use hooks: {exc}")
             mod_bridge, mod_dir = None, None
+    if SDK_MODE:
+        mod_dir = None  # abas powershell/codex seguem no PTY com hooks
 
     # Initialize PTY manager and WebSocket server
+    sdk_options = None
+    if SDK_MODE:
+        # config.json -> "sdk": {"permission_mode": "default"|"auto"|..., "code_mode": true, "model": null}
+        sdk_options = {"permission_mode": "default", "code_mode": True}
+        sdk_options.update(_load_config().get("sdk") or {})
     pty_manager = PtyManager(hooks_settings_path=hooks_settings_path, mod_bridge=mod_bridge,
-                             mod_dir=mod_dir, hello_timeout_s=hello_timeout_s)
+                             mod_dir=mod_dir, hello_timeout_s=hello_timeout_s,
+                             sdk_options=sdk_options)
     ws_server = WebSocketServer(pty_manager, host="127.0.0.1", port=0)
     ws_server.start()
 
@@ -189,7 +239,7 @@ def main():
     # Create pywebview window
     web_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
     window = webview.create_window(
-        "Claude Code Launcher",
+        "Claude Code Launcher (SDK)" if SDK_MODE else "Claude Code Launcher",
         url=os.path.join(web_dir, "index.html"),
         js_api=bridge,
         width=1200,

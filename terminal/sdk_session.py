@@ -1,0 +1,494 @@
+"""
+Aba claude rodando pelo Claude Agent SDK, sem TUI (instancia main.py --sdk).
+
+Plano e medicoes: Docs/plans/2026-12-14-cm-sdk.md. A sessao imita a interface do
+PtySession que o ws_server e o PtyManager usam (read/write/resize/kill/is_alive), mas o
+que trafega no websocket sao eventos JSON (um por mensagem) em vez de bytes de terminal:
+
+  frontend -> write():  {"type": "sdk.hello"} | {"type": "sdk.prompt", "text"} |
+                        {"type": "sdk.permission", "rid", "decision": allow|always|deny} |
+                        {"type": "sdk.interrupt"}; texto cru (Hermes, send_prompt) vira prompt.
+  read() -> frontend:   {"t": "user"|"text"|"tool"|"tool_result"|"perm"|"perm_done"|
+                        "result"|"rate"|"task"|"init"|"status"|"error"|"snapshot", ...}
+
+O estado da aba sai pelo hook_state como nas outras (UserPromptSubmit, PermissionAsk,
+Stop/StopFailure), entao sidebar, sons, toasts e Hermes nao mudam.
+
+Todo o ciclo de vida do ClaudeSDKClient (connect, query, disconnect) roda numa unica
+task (_worker): o client usa um task group do anyio que nao pode ser fechado de outra.
+"""
+
+import asyncio
+import collections
+import json
+import os
+import shutil
+import threading
+import time
+import uuid
+from datetime import datetime, timezone
+
+from terminal.hook_state import write_event
+from terminal import ui_log
+
+IDLE_RELEASE_S = 600      # sem turno por 10 min: o processo claude sai, o proximo prompt faz resume
+HISTORY_MAX = 1500        # eventos guardados pra repintar a aba ao reconectar
+SNAPSHOT_MAX = 600
+TEXT_MAX = 20000
+INPUT_MAX = 1200
+
+
+def _short(value, limit: int = INPUT_MAX) -> str:
+    if isinstance(value, str):
+        text = value
+    else:
+        try:
+            text = json.dumps(value, ensure_ascii=False, default=str)
+        except Exception:
+            text = repr(value)
+    return text if len(text) <= limit else text[:limit] + " ..."
+
+
+def _result_text(content) -> str:
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for c in content:
+            if isinstance(c, dict):
+                parts.append(c.get("text") or ("[" + str(c.get("type")) + "]"))
+            else:
+                parts.append(str(c))
+        return "\n".join(parts)
+    return _short(content)
+
+
+def _transcript_exists(session_id: str) -> bool:
+    import glob
+    root = os.path.join(os.path.expanduser("~"), ".claude", "projects")
+    return bool(glob.glob(os.path.join(glob.escape(root), "*", glob.escape(session_id) + ".jsonl")))
+
+
+def _strip_terminal_input(data: str) -> str:
+    """Texto que chegou como se fosse pro TUI (send_prompt do Hermes): tira o
+    bracketed paste e o Enter."""
+    return data.replace("\x1b[200~", "").replace("\x1b[201~", "").rstrip("\r\n").replace("\r", "\n")
+
+
+class SdkSession:
+    mode = "sdk"
+
+    def __init__(self, session_id: str, group_name: str, path: str,
+                 claude_session_id: str | None = None, session_key: str | None = None,
+                 resume: bool = False, options: dict | None = None, mod_bridge=None):
+        options = options or {}
+        self.id = session_id
+        self.group_name = group_name
+        self.path = path
+        self.terminal_type = "claude"
+        self.claude_session_id = claude_session_id or str(uuid.uuid4())
+        self.agent_session_id = self.claude_session_id
+        self.session_key = session_key or str(uuid.uuid4())
+        self.suspended = False
+        self.mod = None
+        self.usage = None
+        # Aba restaurada que nunca recebeu prompt não tem transcript: resume falharia.
+        self._resume = bool(resume) and _transcript_exists(self.claude_session_id)
+        self._permission_mode = options.get("permission_mode") or "default"
+        self._code_mode = options.get("code_mode", True)
+        self._model = options.get("model") or None
+        # Task tools do launcher (terminal/task_tools.py) pelo listener do ModBridgeServer, com
+        # token desta aba: o mesmo MCP que o mod declara no .mcp.json, sem carregar o mod.
+        self._mcp = None
+        if mod_bridge is not None and getattr(mod_bridge, "url", None):
+            try:
+                token = mod_bridge.tokens.issue(session_id)
+                self._mcp = {"launcher": {"type": "http", "url": mod_bridge.url + "/mcp",
+                                          "headers": {"X-CM-Tab-Token": token}}}
+            except Exception:
+                self._mcp = None
+        self._out = collections.deque()
+        self._history: list[dict] = []
+        self._lock = threading.Lock()
+        self._client = None
+        self._busy = False
+        self._pending: dict[str, tuple] = {}
+        self._last_activity = time.monotonic()
+        self._closed = False
+        self._rate: dict[str, dict] = {}
+        self._loop = asyncio.new_event_loop()
+        self._queue = None
+        self._thread = threading.Thread(target=self._run_loop, name=f"sdk-{session_id}", daemon=True)
+        self._thread.start()
+        if self._resume:
+            threading.Thread(target=self._load_history, daemon=True).start()
+
+    # ---------- interface do PtySession ----------
+    @property
+    def resume_id(self):
+        return self.claude_session_id
+
+    @property
+    def resumable(self) -> bool:
+        # A suspensao de aba nao se aplica: a sessao SDK libera o processo sozinha em ocioso.
+        return False
+
+    @property
+    def is_alive(self) -> bool:
+        return not self._closed
+
+    def read(self) -> str:
+        with self._lock:
+            return self._out.popleft() if self._out else ""
+
+    def write(self, data: str):
+        if self._closed or not isinstance(data, str) or not data:
+            return False
+        msg = None
+        if data.startswith("{"):
+            try:
+                msg = json.loads(data)
+            except ValueError:
+                msg = None
+        if not isinstance(msg, dict):
+            text = _strip_terminal_input(data)
+            if text.strip():
+                self._submit(text)
+            return True
+        kind = msg.get("type")
+        if kind == "sdk.hello":
+            with self._lock:
+                snap = list(self._history[-SNAPSHOT_MAX:])
+                self._out.append(json.dumps({"t": "snapshot", "events": snap, "busy": self._busy},
+                                            ensure_ascii=False))
+        elif kind == "sdk.prompt":
+            text = str(msg.get("text") or "")
+            if text.strip():
+                self._submit(text)
+        elif kind == "sdk.permission":
+            self._loop.call_soon_threadsafe(self._decide, str(msg.get("rid") or ""), str(msg.get("decision") or "deny"))
+        elif kind == "sdk.interrupt":
+            asyncio.run_coroutine_threadsafe(self._interrupt(), self._loop)
+        return True
+
+    def resize(self, cols: int, rows: int):
+        return True
+
+    def suspend(self) -> bool:
+        return False
+
+    def wake(self, cols=None, rows=None) -> bool:
+        return True
+
+    def cpu_snapshot(self):
+        return None
+
+    def track_tool(self, event, tool_use_id):
+        return None
+
+    def permission_dialog_shown(self, tool_use_id):
+        return bool(self._pending)
+
+    def kill(self):
+        """Fechar a aba no meio de um turno ou de uma aprovação: nega o pendente, interrompe o
+        turno e, se em 10 s o worker não sair, cancela ele (o finally solta o processo)."""
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._loop.call_soon_threadsafe(self._abort_for_close)
+            self._loop.call_soon_threadsafe(self._queue.put_nowait, None)
+        except Exception:
+            pass
+
+    def _abort_for_close(self):
+        for fut, _ in list(self._pending.values()):
+            if not fut.done():
+                fut.set_result("deny")
+        if self._busy and self._client is not None:
+            self._loop.create_task(self._interrupt_quiet())
+        self._loop.call_later(10, self._force_stop)
+
+    async def _interrupt_quiet(self):
+        try:
+            await self._client.interrupt()
+        except Exception:
+            pass
+
+    def _force_stop(self):
+        task = getattr(self, "_worker_task", None)
+        if task is not None and not task.done():
+            task.cancel()
+
+    # ---------- eventos ----------
+    def _emit(self, ev: dict, keep: bool = True) -> None:
+        ev.setdefault("ts", time.time())
+        line = json.dumps(ev, ensure_ascii=False, default=str)
+        with self._lock:
+            if keep:
+                self._history.append(ev)
+                if len(self._history) > HISTORY_MAX:
+                    del self._history[: len(self._history) - HISTORY_MAX]
+            self._out.append(line)
+
+    def _state(self, event: str, tool_name: str | None = None, error: bool = False) -> None:
+        if self._closed:
+            return  # close_session já apagou o state da aba; não recriar
+        try:
+            write_event(self.claude_session_id, event, tool_name=tool_name, tab_id=self.id,
+                        session_key=self.session_key, flags={"aborted": False, "error": error})
+        except Exception:
+            pass
+
+    # ---------- loop ----------
+    def _run_loop(self):
+        asyncio.set_event_loop(self._loop)
+        self._queue = asyncio.Queue()
+        self._worker_task = self._loop.create_task(self._worker())
+        try:
+            self._loop.run_forever()
+        finally:
+            try:
+                self._loop.close()
+            except Exception:
+                pass
+
+    def _submit(self, text: str) -> None:
+        while self._queue is None:
+            time.sleep(0.01)
+        self._loop.call_soon_threadsafe(self._queue.put_nowait, text)
+
+    async def _worker(self):
+        try:
+            await self._work()
+        finally:
+            if self._client is not None:
+                await self._release(None)
+            self._loop.stop()
+
+    async def _work(self):
+        while True:
+            try:
+                item = await asyncio.wait_for(self._queue.get(), timeout=30)
+            except asyncio.TimeoutError:
+                if (self._client is not None and not self._busy and not self._pending
+                        and time.monotonic() - self._last_activity > IDLE_RELEASE_S):
+                    await self._release("processo liberado (ocioso); o proximo prompt retoma a sessao")
+                continue
+            if item is None:
+                return
+            await self._run_prompt(item)
+
+    async def _release(self, note: str | None):
+        client, self._client = self._client, None
+        if client is not None:
+            try:
+                await client.disconnect()
+            except Exception as exc:
+                ui_log.log("sdk.disconnect.failed", src="py", session=self.id, error=repr(exc)[:200])
+            if note:
+                self._emit({"t": "status", "text": note})
+
+    def _options(self):
+        from claude_agent_sdk import ClaudeAgentOptions
+        cli = shutil.which("claude")
+        if not cli:
+            # Sem isso o SDK cai no CLI embutido (2.1.191), que recusa o modelo atual.
+            raise RuntimeError("claude não está no PATH desta instância (where claude)")
+        kwargs = dict(
+            cwd=self.path,
+            cli_path=cli,
+            setting_sources=["user", "project", "local"],
+            permission_mode=self._permission_mode,
+            can_use_tool=self._can_use,
+            stderr=lambda line: ui_log.log("sdk.stderr", src="py", session=self.id, line=line[:300]),
+            env={"CLAUDEMANAGER_TAB": self.id, "CLAUDEMANAGER_SESSION_KEY": self.session_key},
+        )
+        if self._code_mode:
+            kwargs["settings"] = json.dumps({"env": {"CLAUDE_CODE_EXPERIMENTAL_CODE_MODE": "1"}})
+        if self._model:
+            kwargs["model"] = self._model
+        if self._mcp:
+            kwargs["mcp_servers"] = self._mcp
+        if self._resume:
+            kwargs["resume"] = self.claude_session_id
+        else:
+            kwargs["session_id"] = self.claude_session_id
+        return ClaudeAgentOptions(**kwargs)
+
+    async def _ensure_client(self):
+        if self._client is not None:
+            return self._client
+        from claude_agent_sdk import ClaudeSDKClient
+        self._emit({"t": "status", "text": "retomando sessao..." if self._resume else "iniciando claude..."}, keep=False)
+        client = ClaudeSDKClient(options=self._options())
+        await client.connect()
+        self._client = client
+        self._resume = True
+        return client
+
+    async def _run_prompt(self, text: str):
+        self._emit({"t": "user", "text": text[:TEXT_MAX]})
+        self._busy = True
+        self._last_activity = time.monotonic()
+        self._state("UserPromptSubmit")
+        failed = False
+        try:
+            client = await self._ensure_client()
+            await client.query(text)
+            async for m in client.receive_response():
+                failed = self._handle(m) or failed
+        except Exception as exc:
+            failed = True
+            self._emit({"t": "error", "text": repr(exc)[:800]})
+            ui_log.log("sdk.turn.failed", src="py", session=self.id, error=repr(exc)[:300])
+            await self._release(None)
+        finally:
+            self._busy = False
+            self._last_activity = time.monotonic()
+            self._state("StopFailure" if failed else "Stop", error=failed)
+
+    def _handle(self, m) -> bool:
+        """Traduz uma mensagem do SDK. Devolve True se o turno terminou com erro."""
+        name = type(m).__name__
+        if name == "SystemMessage":
+            data = getattr(m, "data", {}) or {}
+            if getattr(m, "subtype", "") == "init":
+                sid = data.get("session_id")
+                if sid and sid != self.claude_session_id:
+                    self.claude_session_id = self.agent_session_id = sid
+                self._emit({"t": "init", "model": data.get("model"), "tools": len(data.get("tools") or []),
+                            "mode": data.get("permissionMode"), "version": data.get("claude_code_version")}, keep=False)
+            return False
+        parent = getattr(m, "parent_tool_use_id", None)
+        if name == "AssistantMessage":
+            for block in getattr(m, "content", []) or []:
+                bname = type(block).__name__
+                if bname == "TextBlock" and block.text.strip():
+                    self._emit({"t": "text", "text": block.text[:TEXT_MAX], "parent": parent})
+                elif bname == "ToolUseBlock":
+                    self._emit({"t": "tool", "id": block.id, "name": block.name,
+                                "input": _short(block.input), "parent": parent})
+            if getattr(m, "error", None):
+                self._emit({"t": "error", "text": str(m.error)})
+            return False
+        if name == "UserMessage":
+            content = getattr(m, "content", None)
+            if isinstance(content, list):
+                for block in content:
+                    if type(block).__name__ == "ToolResultBlock":
+                        self._emit({"t": "tool_result", "id": block.tool_use_id,
+                                    "text": _short(_result_text(block.content), 4000),
+                                    "is_error": bool(block.is_error), "parent": parent})
+            return False
+        if name == "ResultMessage":
+            usage = getattr(m, "usage", None) or {}
+            self._emit({"t": "result", "is_error": bool(m.is_error), "cost": getattr(m, "total_cost_usd", None),
+                        "ms": getattr(m, "duration_ms", None), "turns": getattr(m, "num_turns", None),
+                        "cache_read": usage.get("cache_read_input_tokens"),
+                        "cache_write": usage.get("cache_creation_input_tokens")})
+            if getattr(m, "session_id", None):
+                self.claude_session_id = self.agent_session_id = m.session_id
+            return bool(m.is_error)
+        if name == "RateLimitEvent":
+            info = getattr(m, "rate_limit_info", None)
+            if info is not None:
+                kind = str(getattr(info, "rate_limit_type", "") or "")
+                util = getattr(info, "utilization", None)
+                resets = getattr(info, "resets_at", None)
+                if isinstance(resets, (int, float)):
+                    # usage-limits.js faz Date.parse: ISO, como o mod manda
+                    resets = datetime.fromtimestamp(resets, timezone.utc).isoformat().replace("+00:00", "Z")
+                self._rate[kind] = {"kind": kind, "percentUsed": round(util * 100, 1) if isinstance(util, (int, float)) else None,
+                                    "resetsAt": resets}
+                self.usage = {"context": {}, "rate_limits": list(self._rate.values())[:4], "cost_usd": None, "ts": time.time()}
+                self._emit({"t": "rate", "kind": kind, "status": str(getattr(info, "status", "")),
+                            "util": util, "resets_at": getattr(info, "resets_at", None)}, keep=False)
+            return False
+        if name in ("TaskStartedMessage", "TaskNotificationMessage", "TaskProgressMessage"):
+            data = getattr(m, "data", {}) or {}
+            self._emit({"t": "task", "kind": name.replace("Message", ""), "task_id": data.get("task_id"),
+                        "description": data.get("description") or data.get("summary"),
+                        "status": data.get("status"), "task_type": data.get("task_type")})
+            return False
+        return False
+
+    # ---------- permissao ----------
+    async def _can_use(self, tool_name, input_data, ctx):
+        from claude_agent_sdk import PermissionResultAllow, PermissionResultDeny
+        rid = uuid.uuid4().hex[:10]
+        fut = asyncio.get_running_loop().create_future()
+        suggestions = list(getattr(ctx, "suggestions", None) or [])
+        self._pending[rid] = (fut, suggestions)
+        self._state("PermissionAsk", tool_name=tool_name)
+        self._emit({"t": "perm", "rid": rid, "tool": tool_name, "input": _short(input_data, 4000),
+                    "can_always": bool(suggestions)})
+        try:
+            decision = await fut
+        finally:
+            self._pending.pop(rid, None)
+        self._emit({"t": "perm_done", "rid": rid, "decision": decision})
+        self._state("PostToolUse", tool_name=tool_name)
+        if decision == "deny":
+            return PermissionResultDeny(message="Negado pelo usuario no ClaudeManager.")
+        if decision == "always" and suggestions:
+            return PermissionResultAllow(updated_permissions=suggestions)
+        return PermissionResultAllow()
+
+    def _decide(self, rid: str, decision: str):
+        entry = self._pending.get(rid)
+        if entry and not entry[0].done():
+            entry[0].set_result(decision if decision in ("allow", "always", "deny") else "deny")
+
+    async def _interrupt(self):
+        client = self._client
+        for fut, _ in list(self._pending.values()):
+            if not fut.done():
+                fut.set_result("deny")
+        if client is not None and self._busy:
+            try:
+                await client.interrupt()
+                self._emit({"t": "status", "text": "interrompido"})
+            except Exception as exc:
+                self._emit({"t": "error", "text": "interrupt: " + repr(exc)[:300]}, keep=False)
+
+    # ---------- historico ----------
+    def _load_history(self):
+        """Aba restaurada: repinta a conversa a partir do transcript (o mesmo que o TUI grava)."""
+        try:
+            from claude_agent_sdk import get_session_messages
+            msgs = get_session_messages(self.claude_session_id, directory=self.path)
+        except Exception as exc:
+            ui_log.log("sdk.history.failed", src="py", session=self.id, error=repr(exc)[:200])
+            return
+        events = []
+        for sm in msgs[-400:]:
+            message = getattr(sm, "message", None) or {}
+            content = message.get("content") if isinstance(message, dict) else None
+            role = getattr(sm, "type", None) or (message.get("role") if isinstance(message, dict) else None)
+            if isinstance(content, str):
+                if role == "user" and content.strip():
+                    events.append({"t": "user", "text": content[:TEXT_MAX]})
+                elif content.strip():
+                    events.append({"t": "text", "text": content[:TEXT_MAX]})
+                continue
+            for block in content or []:
+                if not isinstance(block, dict):
+                    continue
+                bt = block.get("type")
+                if bt == "text" and (block.get("text") or "").strip():
+                    events.append({"t": "user" if role == "user" else "text", "text": block["text"][:TEXT_MAX]})
+                elif bt == "tool_use":
+                    events.append({"t": "tool", "id": block.get("id"), "name": block.get("name"),
+                                   "input": _short(block.get("input"))})
+                elif bt == "tool_result":
+                    events.append({"t": "tool_result", "id": block.get("tool_use_id"),
+                                   "text": _short(_result_text(block.get("content")), 4000),
+                                   "is_error": bool(block.get("is_error"))})
+        with self._lock:
+            self._history[:0] = events
+            if events:
+                self._out.append(json.dumps({"t": "snapshot", "events": self._history[-SNAPSHOT_MAX:],
+                                             "busy": self._busy}, ensure_ascii=False, default=str))

@@ -490,7 +490,9 @@ class App {
         this.terminalContainerEl.appendChild(wrapper);
 
         // Create xterm instance
-        const instance = new TerminalInstance(sessionId, this.wsPort, wrapper, result.ws_capability);
+        // Instância --sdk: aba claude é SdkTerminalInstance (web/js/sdk-view.js).
+        const InstanceClass = (result.sdk && window.SdkTerminalInstance) ? window.SdkTerminalInstance : TerminalInstance;
+        const instance = new InstanceClass(sessionId, this.wsPort, wrapper, result.ws_capability);
         instance.suspended = !!result.suspended;
         if (instance.suspended) instance.term.write(SUSPENDED_BANNER);
 
@@ -612,7 +614,8 @@ class App {
             wrapper.id = `term-${sessionId}`;
             this.terminalContainerEl.appendChild(wrapper);
 
-            const instance = new TerminalInstance(sessionId, this.wsPort, wrapper, capability);
+            const InstanceClass = (serverData.sdk && window.SdkTerminalInstance) ? window.SdkTerminalInstance : TerminalInstance;
+            const instance = new InstanceClass(sessionId, this.wsPort, wrapper, capability);
             instance.backendState = serverData.state || null;
             instance.backendStateTs = serverData.state_ts ? serverData.state_ts * 1000 : null;
             instance.modState = serverData.mod_state || null;

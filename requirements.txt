@@ -5,3 +5,4 @@ windows-toasts>=1.1.1
 httpx>=0.27
 msal>=1.30
 psutil>=5.9
+claude-agent-sdk==0.2.110

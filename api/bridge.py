@@ -27,7 +27,30 @@ from terminal.input_protocol import InputProtocolError
 WAKE_POLL_SECONDS = 120
 
 CONFIG_PATH = Path(__file__).parent.parent / "config.json"
+# As duas instâncias (normal e --sdk) usam o mesmo arquivo de abas, uma por vez (main.py
+# _ensure_single_instance): fecha uma, abre a outra, e as abas voltam com --resume.
 SESSIONS_PATH = Path(__file__).parent.parent / "sessions.json"
+
+
+def _atomic_dump(path: Path, data: dict) -> None:
+    """tmp + os.replace: um crash ou a outra instância lendo no meio nunca vê arquivo pela metade
+    (um sessions.json truncado voltava como zero abas)."""
+    tmp = path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+    for attempt in range(5):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            # Windows: a outra instância está lendo o arquivo neste instante.
+            if attempt == 4:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
+            time.sleep(0.05)
 
 
 # Pre-write dispatch failures where retrying can actually succeed once the
@@ -61,8 +84,7 @@ def _load_config() -> dict:
 
 
 def _save_config(config: dict):
-    with open(CONFIG_PATH, "w", encoding="utf-8") as f:
-        json.dump(config, f, indent=2, ensure_ascii=False)
+    _atomic_dump(CONFIG_PATH, config)
 
 
 def _load_sessions() -> dict:
@@ -76,8 +98,7 @@ def _load_sessions() -> dict:
 
 
 def _save_sessions(sessions: dict):
-    with open(SESSIONS_PATH, "w", encoding="utf-8") as f:
-        json.dump(sessions, f, indent=2, ensure_ascii=False)
+    _atomic_dump(SESSIONS_PATH, sessions)
 
 
 class Bridge:
@@ -368,6 +389,7 @@ class Bridge:
             "agent_session_id": session.agent_session_id,
             "session_key": session.session_key,
             "suspended": session.suspended,
+            "sdk": getattr(session, "mode", "") == "sdk",
         }
 
     @staticmethod

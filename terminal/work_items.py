@@ -51,12 +51,63 @@ _SORT_STEP = 1000.0
 _MUTEX = globals().get("_MUTEX") or threading.RLock()  # kept across a soft reload
 
 
+# The SDK instance (main.py --sdk) runs beside the normal one and shares this store, so the
+# outermost mutator also holds a byte lock on work_items.lock across processes. Best effort:
+# if the lock cannot be taken in 5 s the write goes ahead as before (process lock only).
+_XLOCK = globals().get("_XLOCK") or {"depth": 0, "fh": None}
+
+
+def _xlock_acquire():
+    try:
+        import msvcrt
+        fh = open(get_data_dir() / "work_items.lock", "a+b")
+    except Exception:
+        return None
+    deadline = time.monotonic() + 5.0
+    while True:
+        try:
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            return fh
+        except OSError:
+            if time.monotonic() > deadline:
+                fh.close()
+                return None
+            time.sleep(0.02)
+
+
+def _xlock_release(fh) -> None:
+    if fh is None:
+        return
+    try:
+        import msvcrt
+        fh.seek(0)
+        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+    except Exception:
+        pass
+    try:
+        fh.close()
+    except Exception:
+        pass
+
+
 def _serialized(fn):
-    """Run `fn` holding the store lock. On every function that writes work_items.json."""
+    """Run `fn` holding the store lock (and, outermost, the cross-process one). On every
+    function that writes work_items.json."""
     @functools.wraps(fn)
     def wrapper(*args, **kwargs):
         with _MUTEX:
-            return fn(*args, **kwargs)
+            outer = _XLOCK["depth"] == 0
+            if outer:
+                _XLOCK["fh"] = _xlock_acquire()
+            _XLOCK["depth"] += 1
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                _XLOCK["depth"] -= 1
+                if outer:
+                    fh, _XLOCK["fh"] = _XLOCK["fh"], None
+                    _xlock_release(fh)
     return wrapper
 
 
