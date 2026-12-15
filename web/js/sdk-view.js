@@ -35,6 +35,7 @@ const SDK_STYLE = `
 .sdk-perm.done { border-color:var(--border-dim); opacity:.6; }
 .sdk-meta { color:var(--text-dim); font-size:11px; margin:2px 0 10px; }
 .sdk-err { color:var(--danger); }
+.sdk-img { color:var(--text-dim); font-size:11px; margin-left:6px; }
 `;
 
 function sdkEsc(s) {
@@ -95,10 +96,22 @@ class SdkTerminalInstance extends TerminalInstance {
             busy: false,
         };
         root.querySelector('button').addEventListener('click', () => this._send({ type: 'sdk.interrupt' }));
-        root.addEventListener('mouseup', () => {
+        root.addEventListener('mouseup', (e) => {
             const sel = String(window.getSelection() || '');
-            if (sel) { try { navigator.clipboard.writeText(sel); } catch (e) { /* sem clipboard */ } }
+            if (sel) { try { navigator.clipboard.writeText(sel); } catch (err) { /* sem clipboard */ } return; }
+            // clique sem seleção (fora de botão/detalhe) = começar a digitar
+            if (!e.target.closest('button, summary, a')) this.focus();
         });
+        // gruda no fim enquanto o usuário não rolar pra cima
+        sdk.stick = true;
+        const log = sdk.log;
+        log.addEventListener('scroll', () => {
+            if (log.clientHeight === 0) return;   // aba escondida: não decide nada
+            sdk.stick = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
+        });
+        if (typeof ResizeObserver !== 'undefined') {
+            new ResizeObserver(() => { if (sdk.stick) this._toBottom(); }).observe(log);
+        }
         this._sdk = sdk;
         return sdk;
     }
@@ -109,11 +122,16 @@ class SdkTerminalInstance extends TerminalInstance {
         return true;
     }
 
+    _toBottom() {
+        const v = this._view();
+        v.log.scrollTop = v.log.scrollHeight;
+        requestAnimationFrame(() => { if (v.stick) v.log.scrollTop = v.log.scrollHeight; });
+    }
+
     _append(el, parent) {
         const v = this._view();
-        const nearBottom = v.log.scrollHeight - v.log.scrollTop - v.log.clientHeight < 80;
         (parent || v.log).appendChild(el);
-        if (nearBottom) v.log.scrollTop = v.log.scrollHeight;
+        if (v.stick) this._toBottom();
         return el;
     }
 
@@ -147,10 +165,13 @@ class SdkTerminalInstance extends TerminalInstance {
             v.perms.clear();
             (ev.events || []).forEach((e) => this._sdkEvent(e));
             this._setBusy(!!ev.busy);
-            v.log.scrollTop = v.log.scrollHeight;
+            v.stick = true;
+            this._toBottom();
             break;
         case 'user':
-            this._append(this._div('sdk-msg sdk-user', sdkEsc(ev.text)));
+            this._view().stick = true;
+            this._append(this._div('sdk-msg sdk-user', sdkEsc(ev.text)
+                + (ev.images ? '<span class="sdk-img">📎 ' + ev.images + (ev.images > 1 ? ' imagens' : ' imagem') + '</span>' : '')));
             this._setBusy(true);
             break;
         case 'text': {
@@ -242,9 +263,13 @@ class SdkTerminalInstance extends TerminalInstance {
         return this.backendState || 'ready';
     }
 
-    sendComposerText(text) {
-        if (!text) return false;
-        const ok = this._send({ type: 'sdk.prompt', text });
+    get acceptsImages() { return true; }
+
+    sendComposerText(text, images) {
+        if (!text && !(images && images.length)) return false;
+        const msg = { type: 'sdk.prompt', text: text || '' };
+        if (images && images.length) msg.images = images;
+        const ok = this._send(msg);
         if (ok) this.lastUserMessageTime = Date.now();
         return ok;
     }
@@ -253,15 +278,21 @@ class SdkTerminalInstance extends TerminalInstance {
         return this.sendComposerText(text);
     }
 
-    fit() { /* sem grade de terminal */ }
+    fit() {
+        // sem grade de terminal; o App chama ao mostrar a aba: é a hora de ir pro fim
+        if (this._sdk && this._sdk.stick) this._toBottom();
+    }
 
     repaint() { /* nada a repintar */ }
 
     async restart() { return false; }
 
     focus() {
+        // aba SDK não tem terminal pra digitar: o composer é a entrada, então abre se estiver minimizado
+        const sp = window.app && window.app.splitter;
+        if (sp && sp._collapsed) sp.setCollapsed(false);
         const ta = document.getElementById('composer-textarea');
-        if (ta) ta.focus();
+        if (ta && !ta.disabled) ta.focus();
     }
 }
 

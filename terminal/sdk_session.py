@@ -77,6 +77,34 @@ def _strip_terminal_input(data: str) -> str:
     return data.replace("\x1b[200~", "").replace("\x1b[201~", "").rstrip("\r\n").replace("\r", "\n")
 
 
+IMAGE_TYPES = {"image/png", "image/jpeg", "image/gif", "image/webp"}
+IMAGE_MAX_B64 = 7_000_000   # ~5 MB de imagem; a API recusa acima disso
+IMAGES_MAX = 8
+
+
+def _clean_images(raw) -> list:
+    """Imagens coladas no composer: [{media_type, data(base64)}], filtradas por tipo e tamanho."""
+    out = []
+    for im in raw if isinstance(raw, list) else []:
+        if not isinstance(im, dict):
+            continue
+        mt, data = str(im.get("media_type") or ""), im.get("data")
+        if mt in IMAGE_TYPES and isinstance(data, str) and 0 < len(data) <= IMAGE_MAX_B64:
+            out.append({"media_type": mt, "data": data})
+        if len(out) >= IMAGES_MAX:
+            break
+    return out
+
+
+async def _image_prompt(text: str, images: list):
+    """Mensagem de usuário com blocos de imagem (stream-json), pro client.query."""
+    content = [{"type": "image", "source": {"type": "base64", "media_type": im["media_type"], "data": im["data"]}}
+               for im in images]
+    if text.strip():
+        content.append({"type": "text", "text": text})
+    yield {"type": "user", "message": {"role": "user", "content": content}, "parent_tool_use_id": None}
+
+
 class SdkSession:
     mode = "sdk"
 
@@ -165,8 +193,9 @@ class SdkSession:
                                             ensure_ascii=False))
         elif kind == "sdk.prompt":
             text = str(msg.get("text") or "")
-            if text.strip():
-                self._submit(text)
+            images = _clean_images(msg.get("images"))
+            if text.strip() or images:
+                self._submit(text, images)
         elif kind == "sdk.permission":
             self._loop.call_soon_threadsafe(self._decide, str(msg.get("rid") or ""), str(msg.get("decision") or "deny"))
         elif kind == "sdk.interrupt":
@@ -255,10 +284,11 @@ class SdkSession:
             except Exception:
                 pass
 
-    def _submit(self, text: str) -> None:
+    def _submit(self, text: str, images: list | None = None) -> None:
         while self._queue is None:
             time.sleep(0.01)
-        self._loop.call_soon_threadsafe(self._queue.put_nowait, text)
+        item = {"text": text, "images": images} if images else text
+        self._loop.call_soon_threadsafe(self._queue.put_nowait, item)
 
     async def _worker(self):
         try:
@@ -329,15 +359,20 @@ class SdkSession:
         self._resume = True
         return client
 
-    async def _run_prompt(self, text: str):
-        self._emit({"t": "user", "text": text[:TEXT_MAX]})
+    async def _run_prompt(self, item):
+        text, images = (item.get("text") or "", item.get("images") or []) if isinstance(item, dict) else (item, [])
+        self._emit({"t": "user", "text": text[:TEXT_MAX], "images": len(images)} if images
+                   else {"t": "user", "text": text[:TEXT_MAX]})
         self._busy = True
         self._last_activity = time.monotonic()
         self._state("UserPromptSubmit")
         failed = False
         try:
             client = await self._ensure_client()
-            await client.query(text)
+            if images:
+                await client.query(_image_prompt(text, images))
+            else:
+                await client.query(text)
             async for m in client.receive_response():
                 failed = self._handle(m) or failed
         except Exception as exc:
@@ -480,6 +515,8 @@ class SdkSession:
                 bt = block.get("type")
                 if bt == "text" and (block.get("text") or "").strip():
                     events.append({"t": "user" if role == "user" else "text", "text": block["text"][:TEXT_MAX]})
+                elif bt == "image" and role == "user":
+                    events.append({"t": "user", "text": "[imagem]"})
                 elif bt == "tool_use":
                     events.append({"t": "tool", "id": block.get("id"), "name": block.get("name"),
                                    "input": _short(block.get("input"))})

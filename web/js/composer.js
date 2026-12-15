@@ -22,6 +22,11 @@ class Composer {
         this.historyIdx = null;      // null = editing fresh; number = browsing history
         this._draft = '';            // saves the in-progress text when entering history mode
         this._saveTimer = null;
+        this.images = [];            // imagens coladas (só aba SDK): [{media_type, data}]
+        this.attachEl = document.createElement('span');
+        this.attachEl.className = 'composer-status';
+        this.attachEl.title = 'Esc com o texto vazio remove as imagens';
+        this.statusEl.parentNode.insertBefore(this.attachEl, this.statusEl);
 
         this._bindEvents();
         this._loadHistory();
@@ -36,10 +41,63 @@ class Composer {
 
     _bindEvents() {
         this.textareaEl.addEventListener('keydown', (e) => this._onKeyDown(e));
+        this.textareaEl.addEventListener('paste', (e) => this._onPaste(e));
+        this.textareaEl.addEventListener('dragover', (e) => { if (this._imageTarget()) e.preventDefault(); });
+        this.textareaEl.addEventListener('drop', (e) => this._onDrop(e));
         this.sendBtnEl.addEventListener('click', () => this._send());
     }
 
+    /** A aba ativa aceita imagem (aba SDK)? */
+    _imageTarget() {
+        const id = this.app.activeTerminalId;
+        const info = id ? this.app.terminals[id] : null;
+        return !!(info && info.instance.acceptsImages);
+    }
+
+    _onPaste(e) {
+        if (!this._imageTarget() || !e.clipboardData) return;
+        const files = [...e.clipboardData.items]
+            .filter((it) => it.kind === 'file' && /^image\//.test(it.type))
+            .map((it) => it.getAsFile()).filter(Boolean);
+        if (!files.length) return;
+        // print do Windows vem só como imagem; Office manda texto + imagem: aí o texto ganha
+        if (e.clipboardData.getData('text/plain')) return;
+        e.preventDefault();
+        files.forEach((f) => this._addImage(f));
+    }
+
+    _onDrop(e) {
+        if (!this._imageTarget() || !e.dataTransfer) return;
+        const files = [...e.dataTransfer.files].filter((f) => /^image\//.test(f.type));
+        if (!files.length) return;
+        e.preventDefault();
+        files.forEach((f) => this._addImage(f));
+    }
+
+    _addImage(fileObj) {
+        if (this.images.length >= 8) { this._flashStatus('Máximo de 8 imagens', true); return; }
+        if (fileObj.size > 5 * 1024 * 1024) { this._flashStatus('Imagem maior que 5 MB', true); return; }
+        const reader = new FileReader();
+        reader.onload = () => {
+            const m = /^data:([^;]+);base64,(.*)$/.exec(String(reader.result || ''));
+            if (!m) return;
+            this.images.push({ media_type: m[1], data: m[2] });
+            this._renderAttach();
+        };
+        reader.readAsDataURL(fileObj);
+    }
+
+    _renderAttach() {
+        const n = this.images.length;
+        this.attachEl.textContent = n ? '📎 ' + n + (n > 1 ? ' imagens' : ' imagem') : '';
+    }
+
     _onKeyDown(e) {
+        if (e.key === 'Escape' && this.images.length && !this.textareaEl.value) {
+            this.images = [];
+            this._renderAttach();
+            return;
+        }
         // Enter (no shift) → send
         if (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.altKey) {
             e.preventDefault();
@@ -99,7 +157,8 @@ class Composer {
 
     _send() {
         const text = this.textareaEl.value;
-        if (!text || !text.trim()) return;
+        const images = this._imageTarget() ? this.images : [];
+        if ((!text || !text.trim()) && !images.length) return;
 
         const sessionId = this.app.activeTerminalId;
         const info = sessionId ? this.app.terminals[sessionId] : null;
@@ -119,13 +178,16 @@ class Composer {
 
         // Use the same terminal input contract as direct paste.
         // Bracketed paste is used automatically when the active terminal supports it.
-        if (!info.instance.sendComposerText(text)) {
+        if (!(images.length ? info.instance.sendComposerText(text, images) : info.instance.sendComposerText(text))) {
             this._flashStatus('Falha ao enviar para o terminal', true);
             return;
         }
 
+        this.images = [];
+        this._renderAttach();
+
         // Push to history (no consecutive duplicates)
-        if (this.history[this.history.length - 1] !== text) {
+        if (text.trim() && this.history[this.history.length - 1] !== text) {
             this.history.push(text);
             if (this.history.length > 50) this.history = this.history.slice(-50);
             this._persistHistory();
