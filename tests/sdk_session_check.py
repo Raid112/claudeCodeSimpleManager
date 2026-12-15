@@ -304,5 +304,30 @@ seen = pump(s6, lambda e: e["t"] == "ctx")
 check(any(e["t"] == "config" for e in seen) and any(e["t"] == "ctx" for e in seen), "hello repinta config e contexto")
 s6.kill()
 
+
+class HangCtxClient(CfgClient):
+    async def get_context_usage(self):
+        import asyncio
+        await asyncio.sleep(60)
+
+
+s7 = SdkSession("tabH", "g", tempfile.gettempdir())
+hc = HangCtxClient(s7)
+
+
+async def _hc_ensure():
+    s7._client = hc
+    return hc
+
+
+s7._ensure_client = _hc_ensure
+s7.write(json.dumps({"type": "sdk.prompt", "text": "oi"}))
+pump(s7, lambda e: e["t"] == "result")
+time.sleep(0.3)
+check((read_state("tabH") or {}).get("status") == "ready", "get_context_usage travado não segura a aba azul")
+s7._handle(msg("SystemMessage", subtype="init", data={"permissionMode": "plan"}))
+check(s7._permission_mode == "plan", "modo vindo do init (CLI trocou sozinho) vira o modo da aba")
+s7.kill()
+
 print(f"\n{PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)

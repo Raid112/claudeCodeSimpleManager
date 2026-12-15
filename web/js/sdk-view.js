@@ -142,7 +142,10 @@ class SdkTerminalInstance extends TerminalInstance {
         };
         root.querySelector('.sdk-stop').addEventListener('click', () => this._send({ type: 'sdk.interrupt' }));
         for (const s of Object.values(sdk.sel)) {
-            s.addEventListener('change', () => this._send({ type: 'sdk.config', [s.dataset.k]: s.value || null }));
+            s.addEventListener('change', () => {
+                this._send({ type: 'sdk.config', [s.dataset.k]: s.value || null });
+                this.focus();   // select focado faz type-ahead: o próximo prompt trocaria a opção
+            });
         }
         root.addEventListener('mouseup', (e) => {
             const sel = String(window.getSelection() || '');

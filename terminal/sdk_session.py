@@ -413,7 +413,6 @@ class SdkSession:
                 await client.query(text)
             async for m in client.receive_response():
                 failed = self._handle(m) or failed
-            await self._context_usage(client)
         except Exception as exc:
             failed = True
             self._emit({"t": "error", "text": repr(exc)[:800]})
@@ -424,6 +423,9 @@ class SdkSession:
             self._last_activity = time.monotonic()
             failed = failed and not getattr(self, "_interrupted", False)
             self._state("StopFailure" if failed else "Stop", error=failed)
+            if self._client is not None:
+                # depois do Stop: a cor muda na hora e um control request travado não segura a aba
+                await self._context_usage(self._client)
             if self._reconnect:
                 # effort só entra no connect: solta o processo, o próximo prompt retoma com o novo
                 self._reconnect = False
@@ -465,6 +467,9 @@ class SdkSession:
                 notes.append("effort " + (effort or "padrão"))
                 if client is not None:
                     self._reconnect = True
+        if notes and client is None and self._busy:
+            # processo subindo agora com os valores velhos: reconecta no fim do turno
+            self._reconnect = True
         if self._reconnect and not self._busy and self._client is not None:
             self._reconnect = False
             await self._release(None)
@@ -477,7 +482,7 @@ class SdkSession:
         if getter is None:
             return
         try:
-            u = await getter()
+            u = await asyncio.wait_for(getter(), timeout=5)
         except Exception as exc:
             ui_log.log("sdk.context.failed", src="py", session=self.id, error=repr(exc)[:200])
             return
@@ -502,6 +507,9 @@ class SdkSession:
                 sid = data.get("session_id")
                 if sid and sid != self.claude_session_id:
                     self.claude_session_id = self.agent_session_id = sid
+                # o CLI muda o modo sozinho (sair do plan); sem isso o reconnect volta o modo velho
+                if data.get("permissionMode") in PERMISSION_MODES and not self._reconnect:
+                    self._permission_mode = data["permissionMode"]
                 self._emit({"t": "init", "model": data.get("model"), "tools": len(data.get("tools") or []),
                             "mode": data.get("permissionMode"), "version": data.get("claude_code_version")}, keep=False)
             return False
