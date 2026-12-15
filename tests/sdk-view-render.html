@@ -33,8 +33,17 @@ document.querySelector('.sdk-q input[value="Verde"]').checked = true;
 document.querySelector('.sdk-q [data-a=send]').click();
 t._sdkEvent({t:'perm_done', rid:'r1', decision:'answered'});
 t._sdkEvent({t:'result', ts: now, ms: 1200, turns: 2});
+t._sdkEvent({t:'config', model:'claude-opus-5-5', mode:'plan', effort:'high'});
+t._sdkEvent({t:'ctx', pct: 72.4, total: 144800, max: 200000});
+const modelSel = document.querySelector('select[data-k="model"]');
+const sentBefore = sent.length;
+const eff = document.querySelector('select[data-k="effort"]');
+eff.value = 'low'; eff.dispatchEvent(new Event('change'));
+const cfgSent = sent.slice(sentBefore);
 const res = {
-  liveBefore, liveAfter: document.querySelectorAll('.sdk-live').length,
+  liveBefore,
+  modelVal: modelSel.value, modeVal: document.querySelector('select[data-k="permission_mode"]').value,
+  cfgSent, ctx: document.querySelector('.sdk-ctx').textContent, ctxCls: document.querySelector('.sdk-ctx').className, liveAfter: document.querySelectorAll('.sdk-live').length,
   texts: [...document.querySelectorAll('.sdk-text')].map(e => e.textContent),
   groups: document.querySelectorAll('.sdk-tgroup').length,
   sumGroupAfterPerm: document.querySelector('.sdk-tgroup summary').textContent,

@@ -7,7 +7,8 @@ que trafega no websocket sao eventos JSON (um por mensagem) em vez de bytes de t
 
   frontend -> write():  {"type": "sdk.hello"} | {"type": "sdk.prompt", "text"} |
                         {"type": "sdk.permission", "rid", "decision": allow|always|deny} |
-                        {"type": "sdk.interrupt"}; texto cru (Hermes, send_prompt) vira prompt.
+                        {"type": "sdk.interrupt"} | {"type": "sdk.config", "model"?,
+                        "permission_mode"?, "effort"?}; texto cru (Hermes, send_prompt) vira prompt.
   read() -> frontend:   {"t": "user"|"text"|"tool"|"tool_result"|"perm"|"perm_done"|
                         "result"|"rate"|"task"|"init"|"status"|"error"|"snapshot", ...}
 
@@ -80,6 +81,8 @@ def _strip_terminal_input(data: str) -> str:
 IMAGE_TYPES = {"image/png", "image/jpeg", "image/gif", "image/webp"}
 IMAGE_MAX_B64 = 7_000_000   # ~5 MB de imagem; a API recusa acima disso
 IMAGES_MAX = 8
+PERMISSION_MODES = ("default", "acceptEdits", "plan", "auto", "bypassPermissions", "dontAsk")
+EFFORTS = ("low", "medium", "high", "xhigh", "max")
 
 
 def _clean_images(raw) -> list:
@@ -146,6 +149,9 @@ class SdkSession:
         self._permission_mode = options.get("permission_mode") or "default"
         self._code_mode = options.get("code_mode", True)
         self._model = options.get("model") or None
+        self._effort = options.get("effort") if options.get("effort") in EFFORTS else None
+        self._reconnect = False
+        self._ctx = None
         # Task tools do launcher (terminal/task_tools.py) pelo listener do ModBridgeServer, com
         # token desta aba: o mesmo MCP que o mod declara no .mcp.json, sem carregar o mod.
         self._mcp = None
@@ -210,6 +216,11 @@ class SdkSession:
                 snap = list(self._history[-SNAPSHOT_MAX:])
                 self._out.append(json.dumps({"t": "snapshot", "events": snap, "busy": self._busy},
                                             ensure_ascii=False))
+            self._emit(dict(self._config(), t="config"), keep=False)
+            if self._ctx:
+                self._emit(dict(self._ctx, t="ctx"), keep=False)
+        elif kind == "sdk.config":
+            asyncio.run_coroutine_threadsafe(self._configure(msg), self._loop)
         elif kind == "sdk.prompt":
             text = str(msg.get("text") or "")
             images = _clean_images(msg.get("images"))
@@ -362,6 +373,8 @@ class SdkSession:
             kwargs["settings"] = json.dumps({"env": {"CLAUDE_CODE_EXPERIMENTAL_CODE_MODE": "1"}})
         if self._model:
             kwargs["model"] = self._model
+        if self._effort:
+            kwargs["effort"] = self._effort
         if self._mcp:
             kwargs["mcp_servers"] = self._mcp
         if self._resume:
@@ -400,6 +413,7 @@ class SdkSession:
                 await client.query(text)
             async for m in client.receive_response():
                 failed = self._handle(m) or failed
+            await self._context_usage(client)
         except Exception as exc:
             failed = True
             self._emit({"t": "error", "text": repr(exc)[:800]})
@@ -410,6 +424,66 @@ class SdkSession:
             self._last_activity = time.monotonic()
             failed = failed and not getattr(self, "_interrupted", False)
             self._state("StopFailure" if failed else "Stop", error=failed)
+            if self._reconnect:
+                # effort só entra no connect: solta o processo, o próximo prompt retoma com o novo
+                self._reconnect = False
+                await self._release(None)
+
+    # ---------- config ao vivo (barra da aba) ----------
+    def _config(self) -> dict:
+        return {"model": self._model, "mode": self._permission_mode, "effort": self._effort}
+
+    async def _configure(self, msg: dict):
+        notes = []
+        client = self._client
+        if "model" in msg:
+            model = str(msg.get("model") or "").strip() or None
+            if model != self._model:
+                self._model = model
+                notes.append("modelo " + (model or "padrão"))
+                if client is not None:
+                    try:
+                        await client.set_model(model)
+                    except Exception as exc:
+                        ui_log.log("sdk.set_model.failed", src="py", session=self.id, error=repr(exc)[:200])
+                        self._reconnect = True
+        if "permission_mode" in msg:
+            mode = str(msg.get("permission_mode") or "")
+            if mode in PERMISSION_MODES and mode != self._permission_mode:
+                self._permission_mode = mode
+                notes.append("permissão " + mode)
+                if client is not None:
+                    try:
+                        await client.set_permission_mode(mode)
+                    except Exception as exc:
+                        ui_log.log("sdk.set_mode.failed", src="py", session=self.id, error=repr(exc)[:200])
+                        self._reconnect = True
+        if "effort" in msg:
+            effort = msg.get("effort") or None
+            if (effort is None or effort in EFFORTS) and effort != self._effort:
+                self._effort = effort
+                notes.append("effort " + (effort or "padrão"))
+                if client is not None:
+                    self._reconnect = True
+        if self._reconnect and not self._busy and self._client is not None:
+            self._reconnect = False
+            await self._release(None)
+        self._emit(dict(self._config(), t="config"), keep=False)
+        if notes:
+            self._emit({"t": "status", "text": "agora: " + ", ".join(notes)})
+
+    async def _context_usage(self, client):
+        getter = getattr(client, "get_context_usage", None)
+        if getter is None:
+            return
+        try:
+            u = await getter()
+        except Exception as exc:
+            ui_log.log("sdk.context.failed", src="py", session=self.id, error=repr(exc)[:200])
+            return
+        if isinstance(u, dict) and isinstance(u.get("percentage"), (int, float)):
+            self._ctx = {"pct": u["percentage"], "total": u.get("totalTokens"), "max": u.get("maxTokens")}
+            self._emit(dict(self._ctx, t="ctx"), keep=False)
 
     def _handle(self, m) -> bool:
         """Traduz uma mensagem do SDK. Devolve True se o turno terminou com erro."""

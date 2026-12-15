@@ -11,7 +11,7 @@ const SDK_STYLE = `
 .sdk-bar { display:flex; align-items:center; gap:10px; padding:4px 10px; border-bottom:1px solid var(--border-dim); color:var(--text-dim); font-size:11px; min-height:24px; }
 .sdk-bar .sdk-busy { color:var(--status-active); }
 .sdk-bar .sdk-asking { color:var(--status-tooluse); }
-.sdk-bar button { margin-left:auto; background:none; border:1px solid var(--border-dim); color:var(--text-secondary); font:inherit; padding:1px 8px; cursor:pointer; }
+.sdk-bar button { background:none; border:1px solid var(--border-dim); color:var(--text-secondary); font:inherit; padding:1px 8px; cursor:pointer; }
 .sdk-bar button:hover { border-color:var(--danger); color:var(--danger); }
 .sdk-log { flex:1; overflow-y:auto; padding:10px 14px 30px; }
 .sdk-msg { margin:8px 0; white-space:pre-wrap; word-break:break-word; line-height:1.45; }
@@ -58,6 +58,12 @@ const SDK_STYLE = `
 .sdk-q button.allow:hover { border-color:var(--status-ready); color:var(--status-ready); }
 .sdk-q.done { border-color:var(--border-dim); opacity:.6; }
 .sdk-cache { color:var(--text-dim); }
+.sdk-bar select { background:var(--bg-secondary); color:var(--text-secondary); border:1px solid var(--border-dim); font:inherit; padding:0 2px; cursor:pointer; }
+.sdk-bar select[data-k="model"] { margin-left:auto; }
+.sdk-bar select:hover { border-color:var(--text-dim); }
+.sdk-ctx { color:var(--text-dim); }
+.sdk-ctx.low { color:var(--status-tooluse); }
+.sdk-ctx.gone { color:var(--danger); }
 .sdk-cache.low { color:var(--status-tooluse); }
 .sdk-cache.gone { color:var(--danger); }
 `;
@@ -77,6 +83,10 @@ function sdkMarkdown(text) {
             .replace(/\*\*([^*\n]+)\*\*/g, '<b>$1</b>');
     }).join('');
 }
+
+// seletores da barra: modelo e permissão trocam ao vivo (set_model / set_permission_mode);
+// effort só entra no connect, então o processo é solto e o próximo prompt retoma com ele
+const SDK_SELECTS = '<select data-k="model" title="Modelo desta aba (troca na hora)"><option value="">modelo padrão</option><option value="fable">fable</option><option value="opus">opus</option><option value="sonnet">sonnet</option><option value="haiku">haiku</option></select><select data-k="permission_mode" title="Modo de permissão desta aba (troca na hora)"><option value="default">pedir</option><option value="acceptEdits">aceitar edições</option><option value="plan">plano</option><option value="auto">auto</option><option value="bypassPermissions">sem pedir</option></select><select data-k="effort" title="Raciocínio (effort): vale a partir do próximo prompt"><option value="">effort padrão</option><option value="low">low</option><option value="medium">medium</option><option value="high">high</option><option value="xhigh">xhigh</option><option value="max">max</option></select>';
 
 class SdkTerminalInstance extends TerminalInstance {
     _connectWs(wsPort) {
@@ -108,7 +118,7 @@ class SdkTerminalInstance extends TerminalInstance {
         if (this._scrollBtn) this._scrollBtn.style.display = 'none';
         const root = document.createElement('div');
         root.className = 'sdk-view';
-        root.innerHTML = '<div class="sdk-bar"><span class="sdk-state">SDK</span><span class="sdk-info"></span><span class="sdk-cache"></span><button type="button" title="Interromper o turno">■ parar</button></div><div class="sdk-log"></div>';
+        root.innerHTML = '<div class="sdk-bar"><span class="sdk-state">SDK</span><span class="sdk-info"></span><span class="sdk-ctx" title="Contexto usado"></span><span class="sdk-cache"></span>' + SDK_SELECTS + '<button type="button" class="sdk-stop" title="Interromper o turno">■ parar</button></div><div class="sdk-log"></div>';
         this.container.appendChild(root);
         const sdk = {
             root,
@@ -116,6 +126,12 @@ class SdkTerminalInstance extends TerminalInstance {
             state: root.querySelector('.sdk-state'),
             info: root.querySelector('.sdk-info'),
             cache: root.querySelector('.sdk-cache'),
+            ctx: root.querySelector('.sdk-ctx'),
+            sel: {
+                model: root.querySelector('select[data-k="model"]'),
+                permission_mode: root.querySelector('select[data-k="permission_mode"]'),
+                effort: root.querySelector('select[data-k="effort"]'),
+            },
             live: null,          // bolha do texto chegando (deltas)
             liveText: '',
             liveRaf: 0,
@@ -124,12 +140,15 @@ class SdkTerminalInstance extends TerminalInstance {
             perms: new Map(),
             busy: false,
         };
-        root.querySelector('button').addEventListener('click', () => this._send({ type: 'sdk.interrupt' }));
+        root.querySelector('.sdk-stop').addEventListener('click', () => this._send({ type: 'sdk.interrupt' }));
+        for (const s of Object.values(sdk.sel)) {
+            s.addEventListener('change', () => this._send({ type: 'sdk.config', [s.dataset.k]: s.value || null }));
+        }
         root.addEventListener('mouseup', (e) => {
             const sel = String(window.getSelection() || '');
             if (sel) { try { navigator.clipboard.writeText(sel); } catch (err) { /* sem clipboard */ } return; }
             // clique sem seleção (fora de botão/detalhe) = começar a digitar
-            if (!e.target.closest('button, summary, a, input, label, textarea, .sdk-q, .sdk-perm')) this.focus();
+            if (!e.target.closest('button, summary, a, input, label, textarea, select, .sdk-q, .sdk-perm')) this.focus();
         });
         // gruda no fim enquanto o usuário não rolar pra cima
         sdk.stick = true;
@@ -431,8 +450,21 @@ class SdkTerminalInstance extends TerminalInstance {
             if (ev.kind === 'TaskStarted') this._append(this._div('sdk-meta', '▸ ' + sdkEsc(ev.description || ev.task_type || 'tarefa')));
             break;
         case 'init':
-            v.info.textContent = [ev.model, ev.mode, ev.version].filter(Boolean).join(' · ');
+            v.info.textContent = [ev.model, ev.version].filter(Boolean).join(' · ');
+            if (ev.mode) this._setSel('permission_mode', ev.mode);
             break;
+        case 'config':
+            this._setSel('model', ev.model);
+            this._setSel('permission_mode', ev.mode);
+            this._setSel('effort', ev.effort);
+            break;
+        case 'ctx': {
+            const pct = Math.round(ev.pct);
+            v.ctx.textContent = 'ctx ' + pct + '%';
+            if (ev.total != null && ev.max != null) v.ctx.title = 'Contexto usado: ' + ev.total + ' de ' + ev.max + ' tokens';
+            v.ctx.className = 'sdk-ctx' + (pct >= 90 ? ' gone' : pct >= 70 ? ' low' : '');
+            break;
+        }
         case 'rate':
             if (ev.util != null) {
                 v.info.title = ev.kind + ': ' + Math.round(ev.util * 100) + '%';
@@ -454,6 +486,14 @@ class SdkTerminalInstance extends TerminalInstance {
         if (this.suspended) return 'suspended';
         if (!this.alive || (this._sawDisconnect && !this._wsConnected)) return 'stopped';
         return this.backendState || 'ready';
+    }
+
+    _setSel(k, value) {
+        const s = this._view().sel[k];
+        if (!s) return;
+        const v = value || '';
+        if (v && !Array.from(s.options).some(o => o.value === v)) s.add(new Option(v, v));
+        s.value = v;
     }
 
     get acceptsImages() { return true; }

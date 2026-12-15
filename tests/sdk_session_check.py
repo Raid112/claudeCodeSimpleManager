@@ -243,5 +243,66 @@ pump(s5, lambda e: e["t"] == "result")
 check(rich.prompts[:1] == ["só texto"], "prompt sem imagem continua str")
 s5.kill()
 
+print("config ao vivo: modelo, permissão, effort e % de contexto")
+
+
+class CfgClient(FakeClient):
+    def __init__(self, session):
+        super().__init__(session)
+        self.calls = []
+        self.disconnected = False
+
+    async def set_model(self, model):
+        self.calls.append(("model", model))
+
+    async def set_permission_mode(self, mode):
+        self.calls.append(("mode", mode))
+
+    async def get_context_usage(self):
+        return {"percentage": 37, "totalTokens": 74000, "maxTokens": 200000}
+
+    async def receive_response(self):
+        yield msg("ResultMessage", is_error=False, total_cost_usd=0.0, duration_ms=5, num_turns=1,
+                  usage={}, session_id=self.s.claude_session_id)
+
+    async def disconnect(self):
+        self.disconnected = True
+
+
+s6 = SdkSession("tabC", "g", tempfile.gettempdir(), options={"effort": "high"})
+check(s6._options().effort == "high", "effort do config entra no ClaudeAgentOptions")
+cfg = CfgClient(s6)
+
+
+async def _cfg_ensure():
+    s6._client = cfg
+    return cfg
+
+
+s6._ensure_client = _cfg_ensure
+s6.write(json.dumps({"type": "sdk.prompt", "text": "oi"}))
+seen = pump(s6, lambda e: e["t"] == "ctx")
+ctx = next((e for e in seen if e["t"] == "ctx"), {})
+check(ctx.get("pct") == 37 and ctx.get("max") == 200000, "fim do turno manda o % de contexto")
+time.sleep(0.1)
+s6.write(json.dumps({"type": "sdk.config", "model": "sonnet", "permission_mode": "acceptEdits"}))
+seen = pump(s6, lambda e: e["t"] == "status")
+check(("model", "sonnet") in cfg.calls and ("mode", "acceptEdits") in cfg.calls, "modelo e permissão trocam no client vivo")
+conf = next((e for e in seen if e["t"] == "config"), {})
+check(conf.get("model") == "sonnet" and conf.get("mode") == "acceptEdits", "evento config devolve o estado novo")
+check(not cfg.disconnected, "modelo/permissão não derrubam o processo")
+s6.write(json.dumps({"type": "sdk.config", "permission_mode": "nada-disso"}))
+seen = pump(s6, lambda e: e["t"] == "config")
+check(seen and seen[-1].get("mode") == "acceptEdits", "modo inválido é ignorado")
+s6.write(json.dumps({"type": "sdk.config", "effort": "max"}))
+pump(s6, lambda e: e["t"] == "status")
+time.sleep(0.1)
+check(cfg.disconnected and s6._client is None, "effort solta o processo (entra no próximo connect)")
+check(s6._options().effort == "max" and s6._options().model == "sonnet", "reconnect usa effort e modelo novos")
+s6.write('{"type": "sdk.hello"}')
+seen = pump(s6, lambda e: e["t"] == "ctx")
+check(any(e["t"] == "config" for e in seen) and any(e["t"] == "ctx" for e in seen), "hello repinta config e contexto")
+s6.kill()
+
 print(f"\n{PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)
