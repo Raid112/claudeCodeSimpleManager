@@ -489,6 +489,35 @@ def test_jira_mine_and_open_only_work_items_and_session_titles():
         gateway.stop()
 
 
+def test_work_items_listing_always_carries_the_project():
+    gateway = make_gateway()
+    gateway.start()
+    try:
+        store = gateway.work_item_store
+        base = store.load_store
+
+        def with_projects():
+            data = base()
+            data["items"].append({"id": "wi_in", "title": "inside", "done": False, "workflow_state": "active",
+                                  "sort_order": 2.0, "number": 2, "project": "Onboarding"})
+            data["items"].append({"id": "wi_out", "title": "outside", "done": False, "workflow_state": "active",
+                                  "sort_order": 3.0, "number": 3, "project": "-"})
+            data["items"].append({"id": "wi_done", "title": "closed", "done": True, "workflow_state": "active",
+                                  "sort_order": 4.0, "number": 4, "project": "TdtGuild"})
+            return data
+
+        store.load_store = with_projects
+        status, body = request(gateway, "GET", "/v1/work-items", HERMES_OLD)
+        listed = {i["id"]: i for i in body["items"]}
+        assert status == 200 and listed["wi_in"]["project"] == "Onboarding", listed
+        assert listed["wi_out"]["project"] == "-", "the decided-outside marker comes through as is"
+        assert "project" in listed["wi_1"] and listed["wi_1"]["project"] is None, "an item from before the field is null, not absent"
+        status, body = request(gateway, "GET", "/v1/work-items?all=1", HERMES_OLD)
+        assert {i["id"]: i for i in body["items"]}["wi_done"]["project"] == "TdtGuild"
+    finally:
+        gateway.stop()
+
+
 def test_last_answer_reads_the_tab_transcript():
     import tempfile
     gateway = make_gateway()

@@ -71,7 +71,8 @@ TOOLS = [
             "session's own tab is linked to. Done tasks are left out unless "
             "`include_done` is true (the 20 closed last). Tasks carry `number` and `ref` "
             "(\"CM-4\"): the short name the user says out loud; see `numbering` in the answer. "
-            "`key` is the Jira issue of the task (its own for a Jira task, `jira` for a manual one)."
+            "`key` is the Jira issue of the task (its own for a Jira task, `jira` for a manual one). "
+            "`project` is the project it belongs to: a name, \"-\" when decided outside any project, null when not linked yet."
         ),
         "inputSchema": {
             "type": "object",
@@ -88,7 +89,7 @@ TOOLS = [
             "conversation. An open task with the same title is returned instead of a "
             "duplicate (`created: false`). `link_this_tab: true` also moves this "
             "session's tab under the new task; leave it out for a follow-up to pick up "
-            "later. `jira`: see its schema."
+            "later. `jira`, `project`: see their schemas."
         ),
         "inputSchema": {
             "type": "object",
@@ -97,6 +98,7 @@ TOOLS = [
                 "description": {"type": "string", "maxLength": work_items.DESCRIPTION_MAX},
                 "link_this_tab": {"type": "boolean"},
                 "jira": {"type": "string", "maxLength": 32, "description": "The Jira issue this task is the work, or a step, of (\"DS-491\"); the plan of the day joins the task to that issue and its dev-workflow feature by it. Not for an issue the task only mentions."},
+                "project": {"type": "string", "maxLength": work_items.PROJECT_MAX, "description": "The project this task belongs to: a name from Docs/Projetos (\"Onboarding\"). \"-\" = decided, outside any project (not the same as unset). Empty string clears it (not linked yet)."},
             },
             "required": ["title"],
             "additionalProperties": False,
@@ -108,7 +110,8 @@ TOOLS = [
             "Change a task's title and/or description by id or number (`id` is the wi_ id, "
             "\"CM-4\" or 4; both come from list_tasks and create_task). `description` replaces the whole text; an empty string "
             "clears it. The title of a Jira task comes from Jira and cannot be changed "
-            "here. `jira` sets the issue of a manual task (an empty string clears it)."
+            "here. `jira` sets the issue of a manual task (an empty string clears it). `project` sets the project "
+            "(\"-\" = outside any project, an empty string clears it)."
         ),
         "inputSchema": {
             "type": "object",
@@ -117,6 +120,7 @@ TOOLS = [
                 "title": {"type": "string", "minLength": 1, "maxLength": TITLE_MAX},
                 "description": {"type": "string", "maxLength": work_items.DESCRIPTION_MAX},
                 "jira": {"type": "string", "maxLength": 32, "description": "The Jira issue this task is the work, or a step, of (\"DS-491\"); the plan of the day joins the task to that issue and its dev-workflow feature by it. Not for an issue the task only mentions."},
+                "project": {"type": "string", "maxLength": work_items.PROJECT_MAX, "description": "The project this task belongs to: a name from Docs/Projetos (\"Onboarding\"). \"-\" = decided, outside any project (not the same as unset). Empty string clears it (not linked yet)."},
             },
             "required": ["id"],
             "additionalProperties": False,
@@ -177,6 +181,18 @@ def _jira(args: dict) -> str | None:
         return work_items.clean_jira_key(value)
     except ValueError:
         raise ToolError(f"jira is not a Jira key: {value!r} (expected like \"DS-491\")")
+
+
+def _project(args: dict) -> str | None:
+    """The `project` argument as a clean project name ("-" kept); blank or absent is None."""
+    value = args.get("project")
+    if value is None:
+        return None
+    try:
+        return work_items.clean_project(value)
+    except ValueError as exc:
+        raise ToolError(str(exc))
+
 
 def _text(args: dict, key: str, limit: int, required: bool = False) -> str | None:
     """A string argument, trimmed. None when absent; ToolError when it is not usable."""
@@ -354,7 +370,9 @@ class TaskTools:
             "person": item.get("person"),
             "woke_by": item.get("woke_by") if item.get("woke_at") else None,
         }
-        return {k: v for k, v in view.items() if v is not None}
+        view = {k: v for k, v in view.items() if v is not None}
+        view["project"] = item.get("project")  # null is information here: not linked yet
+        return view
 
     def list_tasks(self, tab_id: str, args: dict) -> dict:
         _only(args, ("include_done",))
@@ -384,17 +402,18 @@ class TaskTools:
         return {"tasks": tasks, "this_tab_task_id": own, "numbering": NUMBERING}
 
     def create_task(self, tab_id: str, args: dict) -> dict:
-        _only(args, ("title", "description", "link_this_tab", "jira"))
+        _only(args, ("title", "description", "link_this_tab", "jira", "project"))
         title = _text(args, "title", TITLE_MAX, required=True)
         description = _text(args, "description", work_items.DESCRIPTION_MAX)
         jira_key = _jira(args)
+        project = _project(args)
         link_tab = _flag(args, "link_this_tab")
         session = getattr(self.pty_manager, "sessions", {}).get(tab_id) if self.pty_manager else None
         created_by = {"kind": "claude_tab", "group": getattr(session, "group_name", None),
                       "session_key": getattr(session, "session_key", None)}
         item, created = work_items.new_item_once(
             "manual", " ".join(title.split()), description=description, created_by=created_by,
-            jira_key=jira_key)
+            jira_key=jira_key, project=project)
         out = {"task": self._view(item, work_items.task_numbers(work_items.list_items())), "created": created}
         if link_tab:
             keys = self._link_keys(session) if session is not None else []
@@ -408,14 +427,16 @@ class TaskTools:
         return out
 
     def update_task(self, tab_id: str, args: dict) -> dict:
-        _only(args, ("id", "title", "description", "jira"))
+        _only(args, ("id", "title", "description", "jira", "project"))
         wi_id = self._ref(args)
         title = _text(args, "title", TITLE_MAX)
         description = _text(args, "description", work_items.DESCRIPTION_MAX)
         jira_given = "jira" in args
         jira_key = _jira(args)
-        if title is None and description is None and not jira_given:
-            raise ToolError("give a title, a description, a jira key or any of them")
+        project_given = "project" in args
+        project = _project(args)
+        if title is None and description is None and not jira_given and not project_given:
+            raise ToolError("give a title, a description, a jira key or a project")
         if title is not None and not title:
             raise ToolError("title must not be empty")
         item = work_items.resolve_ref(work_items.list_items(), wi_id)
@@ -432,6 +453,8 @@ class TaskTools:
             if item.get("source") == "jira":
                 raise ToolError("a Jira task is that issue already; jira is for manual tasks")
             item = work_items.set_jira_key(wi_id, jira_key) or item
+        if project_given:
+            item = work_items.set_project(wi_id, project) or item
         return {"task": self._view(item, work_items.task_numbers(work_items.list_items()))}
 
     def complete_task(self, tab_id: str, args: dict) -> dict:

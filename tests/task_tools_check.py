@@ -327,6 +327,47 @@ def main() -> int:
         check("7b update_task sets jira alone", not err and set_again["task"].get("key") == "DS-716", set_again)
         refused, err = call("update_task", {"id": made["task"]["id"], "jira": "https://x/browse/DS-1"})
         check("7b a value that is not a Jira key is refused", err and "Jira key" in refused["error"], refused)
+        # ---- 7c. project: where a task belongs ("-" = decided outside any project) ----
+        made, err = call("create_task", {"title": "dashboard do onboarding", "project": " Onboarding "})
+        check("7c create_task stores the project trimmed", not err and made["task"]["project"] == "Onboarding", made)
+        bare, err = call("create_task", {"title": "sem projeto ainda"})
+        check("7c a task not linked yet says so: project is null, not absent",
+              not err and "project" in bare["task"] and bare["task"]["project"] is None, bare)
+        listing, _ = call("list_tasks")
+        by_title = {t["title"]: t for t in listing["tasks"]}
+        check("7c list_tasks returns the project of each task",
+              by_title["dashboard do onboarding"]["project"] == "Onboarding"
+              and by_title["sem projeto ainda"]["project"] is None, by_title)
+        out, err = call("update_task", {"id": bare["task"]["ref"], "project": "-"})
+        check("7c update_task takes '-' (decided: outside any project)", not err and out["task"]["project"] == "-", out)
+        listing, _ = call("list_tasks")
+        check("7c '-' is what list_tasks shows afterwards",
+              {t["id"]: t for t in listing["tasks"]}[bare["task"]["id"]]["project"] == "-")
+        out, err = call("update_task", {"id": bare["task"]["id"], "project": ""})
+        check("7c an empty project clears it back to not linked", not err and out["task"]["project"] is None, out)
+        out, err = call("update_task", {"id": made["task"]["id"], "project": "NfceAtivacao"})
+        check("7c update_task switches the project and logs it",
+              not err and out["task"]["project"] == "NfceAtivacao"
+              and any(r.get("kind") == "project" and r.get("wi") == made["task"]["id"] for r in work_items.read_work_log()))
+        out, err = call("update_task", {"id": made["task"]["id"], "title": "dashboard onboarding v2"})
+        check("7c editing another field leaves the project alone", not err and out["task"]["project"] == "NfceAtivacao", out)
+        refused, err = call("update_task", {"id": made["task"]["id"], "project": "x" * 200})
+        check("7c an over-long project is refused", err and "80" in refused["error"], refused)
+        refused, err = call("update_task", {"id": made["task"]["id"], "project": 7})
+        check("7c a project that is not text is refused", err, refused)
+        refused, err = call("update_task", {"id": made["task"]["id"]})
+        check("7c update_task with nothing to change names project among the options",
+              err and "project" in refused["error"], refused)
+        jira_task = work_items.new_item("jira", "issue do jira", external_key="DS-9002")
+        out, err = call("update_task", {"id": jira_task["id"], "project": "TdtGuild"})
+        check("7c a Jira task can have a project too (unlike jira)", not err and out["task"]["project"] == "TdtGuild", out)
+        schemas = {t["name"]: t for t in rpc("tools/list")["result"]["tools"]}
+        check("7c create_task and update_task declare project, and say what '-' means",
+              all("project" in schemas[n]["inputSchema"]["properties"]
+                  and '"-"' in schemas[n]["inputSchema"]["properties"]["project"]["description"]
+                  for n in ("create_task", "update_task")))
+        check("7c list_tasks says what project null and '-' mean",
+              "project" in schemas["list_tasks"]["description"] and '"-"' in schemas["list_tasks"]["description"])
         check("7 tools/list now has five tools",
               [t["name"] for t in rpc("tools/list")["result"]["tools"]]
               == ["list_tasks", "create_task", "update_task", "complete_task", "reopen_task"])

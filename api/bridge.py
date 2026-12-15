@@ -13,7 +13,7 @@ import webview
 from pathlib import Path
 from terminal.pty_manager import PtyManager
 from terminal.ws_server import WebSocketServer
-from terminal import work_items, jira_client, teams_graph
+from terminal import work_items, jira_client, teams_graph, projects
 from terminal import agent_decisions
 from terminal import agent_contracts
 from terminal import hermes_events
@@ -917,6 +917,14 @@ class Bridge:
 
     def set_work_item_description(self, wi_id: str, description: str = None) -> dict | None:
         return work_items.set_description(wi_id, description)
+
+    def set_work_item_project(self, wi_id: str, project: str = None) -> dict | None:
+        """Link a work item to a project ("-" = outside any project, blank clears it)."""
+        return work_items.set_project(wi_id, project)
+
+    def list_project_names(self) -> list:
+        """Folders with a projeto.json under config.json's projects_dir: what the sidebar suggests."""
+        return projects.list_project_names(_load_config())
 
     def rename_work_item(self, wi_id: str, title: str) -> dict:
         return work_items.rename_item(wi_id, title)

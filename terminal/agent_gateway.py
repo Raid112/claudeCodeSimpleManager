@@ -1227,6 +1227,8 @@ class AgentGateway:
             description = item.get("description")
             if isinstance(description, str) and description:
                 view["description"] = description[:300]
+            # null = not linked yet, "-" = decided outside any project; always present
+            view["project"] = item.get("project")
             out.append(view)
         return out
 

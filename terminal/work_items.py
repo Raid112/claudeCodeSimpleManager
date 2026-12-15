@@ -231,6 +231,10 @@ DESCRIPTION_MAX = 4000
 # created and never reused, so a number written in a plan or a doc keeps naming the same task
 # after it is reordered, parked, completed or reopened. Priority is sort_order, not the number.
 REF_PREFIX = "CM"
+# Project a task belongs to: a name (a folder under the projects dir), or PROJECT_NONE for "decided:
+# outside any project". None (no key, or null) is the third state: not linked yet.
+PROJECT_NONE = "-"
+PROJECT_MAX = 80
 JIRA_KEY_RE = re.compile(r"[A-Z][A-Z0-9]*-\d+")
 _REF_RE = re.compile(rf"(?:{REF_PREFIX}\s*-?\s*)?(\d{{1,6}})", re.IGNORECASE)
 
@@ -317,14 +321,16 @@ def new_item(source: str, title: str, external_key: str | None = None,
              duedate: str | None = None, duedate_has_time: bool = False,
              person: str | None = None, ts: float | None = None,
              description: str | None = None, created_by: dict | None = None,
-             jira_key: str | None = None) -> dict:
+             jira_key: str | None = None, project: str | None = None) -> dict:
     """Create a work item. For source=jira, seeds jira_last_seen so the first
     refresh never reports a false status/duedate change.
 
     `description` is free text shown under the title. `created_by` records who made
     the item when it was not the user's own click (a Claude tab: terminal/task_tools.py).
-    `jira_key` is the Jira issue a manual item is the work, or a step, of (clean_jira_key)."""
+    `jira_key` is the Jira issue a manual item is the work, or a step, of (clean_jira_key).
+    `project` is the project it belongs to (clean_project)."""
     jira_key = clean_jira_key(jira_key)
+    project = clean_project(project)
     if ts is None:
         ts = time.time()
     store = load_store()
@@ -356,6 +362,7 @@ def new_item(source: str, title: str, external_key: str | None = None,
         "created_at": ts,
         "closed_at": None,
         "jira_key": jira_key,
+        "project": project,
         "jira_last_seen": (
             {"status": status, "duedate": duedate, "ts": ts} if source == "jira" else None
         ),
@@ -451,6 +458,76 @@ def set_jira_key(wi_id: str, key: str | None) -> dict | None:
     save_store(store)
     log_action("jira_key", wi=wi_id, detail={"key": text})
     return it
+
+
+def clean_project(value) -> str | None:
+    """A project name with its whitespace collapsed; blank is None (not linked yet). PROJECT_NONE
+    ("-") is kept as is. Anything that is not text, or is longer than PROJECT_MAX, raises
+    ValueError."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"project must be text, not {type(value).__name__}")
+    text = " ".join(value.split())
+    if len(text) > PROJECT_MAX:
+        raise ValueError(f"project is longer than {PROJECT_MAX} characters")
+    return text or None
+
+
+@_serialized
+def set_project(wi_id: str, project: str | None) -> dict | None:
+    """Set the project of a work item (blank clears it back to "not linked yet"; PROJECT_NONE
+    marks it as outside any project). Any source. Returns the updated item, or None if not found."""
+    text = clean_project(project)
+    store = load_store()
+    it = _find(store, wi_id)
+    if not it:
+        return None
+    if text == it.get("project"):
+        return it
+    it["project"] = text
+    save_store(store)
+    log_action("project", wi=wi_id, detail={"project": text})
+    return it
+
+
+@_serialized
+def import_projects(mapping: dict, dry_run: bool = False, force: bool = False) -> dict:
+    """One-time import of task -> project links, {"CM-33": "Onboarding", "CM-11": None, ...}
+    (None means PROJECT_NONE). Matches the stored short number of OPEN items only, and never
+    overwrites a project already set. Records itself in the store, so a second run changes
+    nothing unless `force`. Returns {"already", "set", "kept", "missing", "invalid"}; with
+    `dry_run` nothing is written."""
+    store = load_store()
+    report = {"already": False, "set": [], "kept": [], "missing": [], "invalid": []}
+    if store.get("projects_imported") and not force:
+        report["already"] = True
+        return report
+    by_number = {it["number"]: it for it in store["items"]
+                 if _is_open(it) and isinstance(it.get("number"), int)}
+    for ref, name in mapping.items():
+        match = _REF_RE.fullmatch(str(ref).strip())
+        item = by_number.get(int(match.group(1))) if match else None
+        if item is None:
+            report["missing"].append(ref)
+            continue
+        try:
+            value = PROJECT_NONE if name is None else clean_project(name)
+        except ValueError:
+            value = None
+        if value is None:
+            report["invalid"].append(ref)
+        elif item.get("project") is not None:
+            report["kept"].append(ref)
+        else:
+            report["set"].append((ref, value))
+            if not dry_run:
+                item["project"] = value
+                log_action("project", wi=item["id"], detail={"project": value, "by": "import"})
+    if not dry_run:
+        store["projects_imported"] = {"at": time.time(), "set": len(report["set"])}
+        save_store(store)
+    return report
 
 
 @_serialized

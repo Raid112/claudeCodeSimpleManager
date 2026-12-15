@@ -162,6 +162,28 @@ class Sidebar {
         return `<div class="wi-desc" data-descwi="${it.id}" title="${this._esc(cut(text, 600))}">${this._esc(cut(text, 240))}</div>`;
     }
 
+    /** Project chip. "-" (decided, outside any project) is a dim "sem projeto"; no project yet
+     * draws nothing (_projAdd asks instead). The name can come from a model
+     * (create_task/update_task): text only, never markup. */
+    _projChip(it) {
+        const p = (it.project || '').trim();
+        if (!p) return '';
+        const none = p === '-';
+        const tip = none ? 'fora de projeto (clique para trocar)' : `projeto ${p} (clique para trocar)`;
+        return `<span class="wi-proj${none ? ' none' : ''}" data-projwi="${it.id}" title="${this._esc(tip)}">${none ? 'sem projeto' : this._esc(p)}</span>`;
+    }
+
+    /** The card's project slot, at the right of its footer row: the chip, or "＋ projeto". */
+    _projSlot(it) {
+        return this._projChip(it) || this._projAdd(it);
+    }
+
+    /** "＋ projeto" for a card whose task has none yet. */
+    _projAdd(it) {
+        if ((it.project || '').trim()) return '';
+        return `<span class="addProj" data-addproj="${it.id}" title="vincular a um projeto (ou marcar como fora de projeto)">＋ projeto</span>`;
+    }
+
     /** "CM-4" chip: the short name Caio says to a Claude tab. Empty when the item has no number. */
     _numChip(n) {
         if (!n) return '';
@@ -342,7 +364,7 @@ class Sidebar {
         const label = it.source === 'jira' ? '＋ nova aba nesta issue' : '＋ nova aba';
         const addDesc = it.description ? ''
             : `<span class="addDesc" data-adddesc="${it.id}" title="escrever uma descrição para este item">＋ descrição</span>`;
-        html += `<div class="addSess" data-additem="${it.id}">${label}${addDesc}</div>`;
+        html += `<div class="addSess" data-additem="${it.id}">${label}${addDesc}${this._projSlot(it)}</div>`;
         html += `</div>`;
 
         return html;
@@ -367,7 +389,7 @@ class Sidebar {
                 + `${auto ? 'aguardando resposta' : 'aguardando'}</span><span class="wait-since">há ${since}</span></div>`;
             html += `<div class="wi-title">${this._esc(it.title)}</div>`;
             html += this._descLine(it);
-            html += `<div class="wait-meta"><span>${tabs}</span>${this._waitingCacheSummary(sess)}</div></div>`;
+            html += `<div class="wait-meta"><span>${tabs}</span>${this._waitingCacheSummary(sess)}${this._projSlot(it)}</div></div>`;
             html += `<svg class="wi-resume" viewBox="0 0 20 20" title="retomar agora (revela as abas)" data-resumewi="${it.id}"><use href="#i-play"/></svg>`;
             html += `<svg class="wi-done" viewBox="0 0 20 20" title="concluir work item (fecha todas as abas dele)" data-complete="${it.id}"><use href="#i-check"/></svg>`;
             html += `</div>`;
@@ -538,6 +560,19 @@ class Sidebar {
             this._startEditDescription(el.dataset.adddesc);
         }));
 
+        // projeto: o chip troca, "＋ projeto" vincula; o mesmo editor
+        // O mousedown não tira o foco do campo: um segundo clique no chip não fecha o editor aberto.
+        q('.wi-proj[data-projwi], .addProj[data-addproj]').forEach(el =>
+            el.addEventListener('mousedown', (e) => e.preventDefault()));
+        q('.wi-proj[data-projwi]').forEach(el => el.addEventListener('click', (e) => {
+            e.preventDefault(); e.stopPropagation();
+            this._startEditProject(el.dataset.projwi);
+        }));
+        q('.addProj[data-addproj]').forEach(el => el.addEventListener('click', (e) => {
+            e.stopPropagation();
+            this._startEditProject(el.dataset.addproj);
+        }));
+
         // complete work item (hover check)
         q('.wi-done[data-complete]').forEach(el => el.addEventListener('click', (e) => {
             e.stopPropagation();
@@ -564,7 +599,7 @@ class Sidebar {
         q('.wi-top[data-lockwi]').forEach(el => el.addEventListener('click', (e) => {
             // .pri é a alça de arraste (repriorizar); svg são aguardar/concluir; .wi-title renomeia.
             if (e.target.closest('svg') || e.target.closest('.wi-title') || e.target.closest('.wi-desc')
-                || e.target.closest('.pri')) return;
+                || e.target.closest('.wi-proj') || e.target.closest('.wi-proj-edit') || e.target.closest('.pri')) return;
             this.app.ackWorkItemWake(el.dataset.lockwi);   // "↩ fulano respondeu" já foi visto
             this.app.toggleLockedItem(el.dataset.lockwi);
         }));
@@ -710,6 +745,55 @@ class Sidebar {
         input.addEventListener('blur', finish);
         input.addEventListener('keydown', (e) => {
             if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); input.blur(); }
+            else if (e.key === 'Escape') { e.preventDefault(); cancel(); }
+        });
+        for (const ev of ['click', 'dblclick']) input.addEventListener(ev, (e) => e.stopPropagation());
+    }
+
+    /** Editor do projeto, numa linha própria no fim do corpo do card (sob o título). O campo aceita texto livre e sugere as pastas com projeto.json (datalist); "-" marca
+     * "fora de projeto"; vazio desvincula. Enter salva, Esc cancela. */
+    async _startEditProject(wiId) {
+        const card = this.container.querySelector(`.wi[data-wi="${wiId}"]`);
+        const body = card && card.querySelector('.wi-body');
+        if (!body || card.querySelector('.wi-proj-edit')) return;
+        const it = (this.app.workItems.items || []).find(x => x.id === wiId);
+        let names = [];
+        try { names = (await window.pywebview.api.list_project_names()) || []; } catch (e) { console.warn('list_project_names failed', e); }
+        // redesenhou, ou um segundo clique já abriu o editor, enquanto buscava as sugestões
+        if (!document.body.contains(card) || card.querySelector('.wi-proj-edit')) return;
+        const row = document.createElement('div');
+        row.className = 'wi-proj-edit';
+        const input = document.createElement('input');
+        input.className = 'wi-proj-input';
+        input.type = 'text';
+        input.maxLength = 80;
+        input.placeholder = 'projeto (- = fora de projeto)';
+        input.setAttribute('list', `wi-proj-list-${wiId}`);
+        input.value = (it && it.project) || '';
+        const list = document.createElement('datalist');
+        list.id = `wi-proj-list-${wiId}`;
+        for (const [value, label] of [['-', 'fora de projeto'], ...names.map(n => [n, ''])]) {
+            const opt = document.createElement('option');
+            opt.value = value;
+            if (label) opt.label = label;
+            list.appendChild(opt);
+        }
+        row.append(input, list);
+        body.appendChild(row);
+        this.app._isRenaming = true;
+        card.draggable = false;   // arrastar dentro do campo selecionaria o card, não o texto
+        input.focus();
+        input.select();
+        let done = false;
+        const cancel = () => { done = true; this.app._isRenaming = false; this.render(); };
+        const finish = () => {
+            if (done) return;
+            done = true;
+            this.app.setWorkItemProject(wiId, input.value);
+        };
+        input.addEventListener('blur', finish);
+        input.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter') { e.preventDefault(); input.blur(); }
             else if (e.key === 'Escape') { e.preventDefault(); cancel(); }
         });
         for (const ev of ['click', 'dblclick']) input.addEventListener(ev, (e) => e.stopPropagation());

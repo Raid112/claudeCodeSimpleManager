@@ -525,6 +525,45 @@ def main() -> int:
         check("21 a manual item without a key has jira_key None",
               work_items.new_item("manual", "sem chave").get("jira_key") is None)
 
+        # ---- 22. project: where a task belongs; "-" = decided outside any project, None = not linked yet ----
+        fresh = work_items.new_item("manual", "sem vínculo")
+        check("22 a new item is not linked yet (None, not '-')", fresh.get("project") is None, fresh.get("project"))
+        named = work_items.new_item("manual", "do projeto", project="  Onboarding \n")
+        check("22 new_item stores the project trimmed", named.get("project") == "Onboarding", named.get("project"))
+        check("22 whitespace inside the name collapses",
+              work_items.clean_project("Nfce   Ativacao\t x") == "Nfce Ativacao x")
+        check("22 set_project replaces, keeps '-' and clears on blank",
+              work_items.set_project(named["id"], "NfceAtivacao")["project"] == "NfceAtivacao"
+              and work_items.set_project(named["id"], "-")["project"] == "-"
+              and work_items.set_project(named["id"], "  ")["project"] is None)
+        work_items.set_project(named["id"], "-")
+        stored = next(i for i in work_items.load_store()["items"] if i["id"] == named["id"])
+        check("22 '-' survives a reload as '-' (decided is not unset)", stored["project"] == "-", stored.get("project"))
+        check("22 an unknown id is None", work_items.set_project("wi_nope", "X") is None)
+        refused = []
+        for bad in ("x" * (work_items.PROJECT_MAX + 1), 7, ["Onboarding"]):
+            try:
+                work_items.set_project(named["id"], bad)
+            except ValueError:
+                refused.append(bad)
+        check("22 an over-long or non-text project is refused", len(refused) == 3, refused)
+        check("22 ...and a refused value changes nothing",
+              next(i for i in work_items.load_store()["items"] if i["id"] == named["id"])["project"] == "-")
+        jira_item = work_items.new_item("jira", "issue", external_key="DS-9001")
+        check("22 any source can have a project (a Jira task too)",
+              work_items.set_project(jira_item["id"], "TdtGuild")["project"] == "TdtGuild")
+        work_items.complete_item(jira_item["id"])
+        work_items.reopen_item(jira_item["id"])
+        check("22 done and reopen keep the project",
+              next(i for i in work_items.load_store()["items"] if i["id"] == jira_item["id"])["project"] == "TdtGuild")
+        legacy = work_items.load_store()
+        old = next(i for i in legacy["items"] if i["id"] == fresh["id"])
+        old.pop("project", None)
+        work_items.save_store(legacy)
+        check("22 an item saved before the field takes one", work_items.set_project(fresh["id"], "Onboarding")["project"] == "Onboarding")
+        logged = [r for r in _read_work_log() if r.get("kind") == "project" and r.get("wi") == named["id"]]
+        check("22 each change is logged", logged and logged[0]["detail"] == {"project": "NfceAtivacao"}, logged)
+
         print(f"\n{_passed} passed, {_failed} failed")
         return 1 if _failed else 0
     finally:

@@ -1088,6 +1088,23 @@ body.col-resizing {
   font:inherit;line-height:1.4;padding:3px 5px;outline:none}
 .addDesc{float:right;color:inherit}
 .addDesc:hover{color:#fff}
+/* projeto da tarefa: chip discreto à direita do rodapé do card ("-" = fora de projeto, mais apagado);
+   quem ainda não tem vê "＋ projeto" no mesmo lugar; o editor ocupa uma linha própria sob o título */
+.wi-proj{flex:0 1 auto;min-width:0;max-width:120px;font-size:10px;line-height:14px;padding:0 5px;
+  border-radius:var(--tr-sm);background:#131318;color:var(--text-dim);border:1px solid #24242e;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:pointer}
+.wi-proj:hover{color:#fff;border-color:#3a3a44}
+.wi-proj.none{opacity:.55;font-style:italic}
+.addProj{flex:none;color:inherit;white-space:nowrap}
+.addProj:hover{color:#fff}
+/* rodapé em flex: o chip encolhe com reticências antes de "＋ descrição" quebrar de linha */
+.addSess{display:flex;align-items:center;gap:10px;white-space:nowrap}
+.addSess .addDesc,.addSess>.wi-proj:first-child,.addSess>.addProj:first-child{margin-left:auto}
+.wait-meta .wi-proj,.wait-meta .addProj{margin-left:auto}
+.wi-proj-edit{margin-top:4px}
+.wi-proj-input{display:block;width:100%;box-sizing:border-box;background:var(--bg-primary);
+  color:var(--text-primary);border:1px solid var(--accent);border-radius:3px;font:inherit;
+  font-size:11px;padding:2px 5px;outline:none}
 /* gaveta travada: só as abas deste item ficam expandidas na barra. Sinalizado por realce da
    borda (badge de texto colidiria com os ícones de arquivar/concluir que surgem no hover). */
 .wi.locked{border-color:color-mix(in srgb,var(--c) 55%,#191921);

@@ -396,7 +396,7 @@ class App {
             // Uma aba claude também cria item agora (terminal/task_tools.py), então o snapshot
             // muda sem clique. Com um editor aberto (renomear, descrição) o redesenho espera
             // o próximo tick. Olha o DOM, não uma flag: sem editor na tela, nada segura.
-            if (document.querySelector('.wi-desc-input, .sidebar-rename-input, .tab-rename-input')) return;
+            if (document.querySelector('.wi-desc-input, .wi-proj-input, .sidebar-rename-input, .tab-rename-input')) return;
             const items = await this.refreshWorkItems();
             // refreshWorkItems já redesenhou se o snapshot mudou; senão, só a lista de fechados.
             if (await this.refreshClosedTabs() && !items) await this.sidebar.render();
@@ -1034,6 +1034,16 @@ class App {
             await window.pywebview.api.set_work_item_description(wiId, text || '');
         } catch (e) { console.warn('set_work_item_description failed', e); }
         // Texto igual não muda o snapshot, e aí o refresh não redesenha: o editor tem que sair.
+        if (!(await this.refreshWorkItems())) this.sidebar.render();
+    }
+
+    /** Vincula um work item a um projeto ("-" = fora de projeto, vazio desvincula). */
+    async setWorkItemProject(wiId, text) {
+        this._isRenaming = false;
+        try {
+            await window.pywebview.api.set_work_item_project(wiId, (text || '').trim());
+        } catch (e) { console.warn('set_work_item_project failed', e); }
+        // Mesmo valor não muda o snapshot, e aí o refresh não redesenha: o editor tem que sair.
         if (!(await this.refreshWorkItems())) this.sidebar.render();
     }
 
