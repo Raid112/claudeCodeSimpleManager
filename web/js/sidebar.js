@@ -107,7 +107,7 @@ class Sidebar {
     _dotClass(status) {
         return ({
             ready: 'd-ready', running: 'd-active', tooluse: 'd-tooluse',
-            waiting: 'd-waiting', stopped: 'd-stopped', suspended: 'd-suspended',
+            waiting: 'd-waiting', stopped: 'd-stopped', suspended: 'd-suspended', error: 'd-error',
         })[status] || 'd-stopped';
     }
 
@@ -115,6 +115,7 @@ class Sidebar {
     _itemDot(statuses) {
         if (statuses.includes('waiting')) return 'd-waiting';
         if (statuses.includes('tooluse')) return 'd-tooluse';
+        if (statuses.includes('error')) return 'd-error';
         if (statuses.includes('running')) return 'd-active';
         if (statuses.includes('ready')) return 'd-ready';
         if (statuses.length && statuses.every(s => s === 'suspended')) return 'd-suspended';

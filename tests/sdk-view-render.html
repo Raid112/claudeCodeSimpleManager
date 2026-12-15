@@ -1,0 +1,48 @@
+<!doctype html><html><head><meta charset="utf-8"></head><body>
+<div id="wrap" style="position:relative;width:800px;height:400px"></div>
+<textarea id="composer-textarea"></textarea>
+<pre id="out"></pre>
+<script>
+window.onerror = (m, s, l) => { document.getElementById('out').textContent = 'JSERR ' + m + ' @' + l; };
+class TerminalInstance { constructor(c){ this.container=c; this.term=null; this.lastUserMessageTime=null; }
+  get cacheRemainingMs(){ if(!this.lastUserMessageTime) return null; return 3600000-(Date.now()-this.lastUserMessageTime); }
+  dispose(){} }
+</script>
+<script src="../web/js/sdk-view.js"></script>
+<script>
+const sent = [];
+const t = new SdkTerminalInstance(document.getElementById('wrap'));
+t._send = (o) => { sent.push(o); return true; };
+const now = Date.now()/1000;
+t._sdkEvent({t:'snapshot', busy:false, events:[{t:'user', text:'oi', ts: now-600}, {t:'text', text:'velho **ok**'}]});
+t._sdkEvent({t:'user', text:'faz', images:2, ts: now});
+t._sdkEvent({t:'delta', text:'parc'}); t._sdkEvent({t:'delta', text:'ial'});
+const liveBefore = document.querySelectorAll('.sdk-live').length;
+t._sdkEvent({t:'text', text:'parcial final'});
+t._sdkEvent({t:'tool', id:'a', name:'Bash', input:'{"command":"ls"}'});
+t._sdkEvent({t:'tool', id:'b', name:'Bash', input:'{"command":"pwd"}'});
+t._sdkEvent({t:'tool', id:'c', name:'Edit', input:'{}', diff:[{file:'a.py', old:'x = 1', new:'x = 2\n<b>'}]});
+t._sdkEvent({t:'tool_result', id:'a', text:'ok'});
+t._sdkEvent({t:'tool_result', id:'b', text:'boom', is_error:true});
+const sumRunning = document.querySelector('.sdk-tgroup summary').textContent;
+t._sdkEvent({t:'ask', rid:'r1', questions:[{question:'Cor?', header:'Cor', multiSelect:false, options:[{label:'Azul'},{label:'Verde'}]}]});
+const barAsk = document.querySelector('.sdk-state').textContent;
+document.querySelector('.sdk-q input[value="Verde"]').checked = true;
+document.querySelector('.sdk-q [data-a=send]').click();
+t._sdkEvent({t:'perm_done', rid:'r1', decision:'answered'});
+t._sdkEvent({t:'result', ts: now, ms: 1200, turns: 2});
+const res = {
+  liveBefore, liveAfter: document.querySelectorAll('.sdk-live').length,
+  texts: [...document.querySelectorAll('.sdk-text')].map(e => e.textContent),
+  groups: document.querySelectorAll('.sdk-tgroup').length,
+  groupOpen: document.querySelector('.sdk-tgroup').open,
+  sumRunning, sumAfter: document.querySelector('.sdk-tgroup summary').textContent,
+  diffAdd: document.querySelector('.sdk-diff .add').innerHTML,
+  barAsk, barAfter: document.querySelector('.sdk-state').textContent,
+  sent, qDone: document.querySelector('.sdk-q').className,
+  userImg: document.querySelector('.sdk-img') && document.querySelector('.sdk-img').textContent,
+  cache: document.querySelector('.sdk-cache').textContent,
+  lastUserMessageTimeOk: Math.abs(t.lastUserMessageTime - now*1000) < 5,
+};
+document.getElementById('out').textContent = 'RESULT ' + JSON.stringify(res);
+</script></body></html>

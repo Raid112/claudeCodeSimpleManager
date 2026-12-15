@@ -1346,3 +1346,11 @@ body.col-resizing {
 .closed-row .closed-ago{color:var(--text-dim);font-size:10px;white-space:nowrap}
 .closed-row .closed-revive{cursor:pointer;color:var(--text-dim);font-size:13px;padding:0 4px;border-radius:var(--tr-sm)}
 .closed-row .closed-revive:hover{color:#fff;background:#22222a}
+
+
+/* error: turno terminou com falha (StopFailure). Vermelho fixo, sem animação. */
+.terminal-dot.error, .tab .tab-dot.error { background: var(--danger); border-color: var(--danger); box-shadow: 0 0 6px var(--danger); }
+.tab.active.status-error { border-bottom-color: var(--danger); box-shadow: 0 2px 8px rgba(255, 80, 80, 0.3); }
+.tab:not(.active).status-error { box-shadow: inset 0 -2px 0 var(--danger); }
+.d-error, .rail-dot.d-error { background: var(--danger); box-shadow: 0 0 6px var(--danger); }
+.group-badge.error { background: var(--danger); color: var(--bg-primary); }

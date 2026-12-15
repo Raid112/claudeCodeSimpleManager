@@ -259,7 +259,7 @@ def main() -> int:
     norm = hermes_events.normalize_event({"ts": time.time(), "session_key": "k", "event": "PermissionAsk", "tool": "Bash"}, "PreToolUse")
     check("6 PermissionAsk publishes permission_requested", norm and norm["event_type"] == "permission_requested" and norm["status"] == "tooluse")
     check("6 StopFailure is logged only", hermes_events.normalize_event({"ts": time.time(), "session_key": "k", "event": "StopFailure"}, None) is None)
-    check("6 StopFailure -> ready in hook_state", hook_state._derive_status("StopFailure", None) == "ready")
+    check("6 StopFailure -> error in hook_state", hook_state._derive_status("StopFailure", None) == "error")
     check("6 SessionEnd leaves status untouched", hook_state._derive_status("SessionEnd", "Stop") is None)
 
     shutil.rmtree(tmp, ignore_errors=True)

@@ -169,5 +169,79 @@ check(s4._resume is False, "sem transcript não tenta resume (usa session_id nov
 s4.kill()
 check(s.write("x") is False, "write depois do kill é ignorado")
 
+print("imagem colada, streaming, diff, pergunta e erro")
+
+
+class RichClient(FakeClient):
+    async def query(self, prompt):
+        if isinstance(prompt, str):
+            self.prompts.append(prompt)
+        else:
+            self.prompts.append([m async for m in prompt])
+
+    async def receive_response(self):
+        yield msg("StreamEvent", event={"type": "content_block_delta", "delta": {"type": "text_delta", "text": "pen"}},
+                  parent_tool_use_id=None)
+        yield msg("AssistantMessage", content=[msg("TextBlock", text="pensando"),
+                                               msg("ToolUseBlock", id="e1", name="Edit",
+                                                   input={"file_path": "a.py", "old_string": "x = 1", "new_string": "x = 2"})],
+                  parent_tool_use_id=None, error=None)
+        q = {"questions": [{"question": "Cor?", "header": "Cor", "multiSelect": False,
+                            "options": [{"label": "Azul", "description": ""}, {"label": "Verde", "description": ""}]}]}
+        r = await self.s._can_use("AskUserQuestion", q, Ctx())
+        self.answer = r
+        yield msg("ResultMessage", is_error=True, total_cost_usd=0.0, duration_ms=5, num_turns=1,
+                  usage={}, session_id=self.s.claude_session_id)
+
+
+s5 = SdkSession("tabR", "g", tempfile.gettempdir())
+rich = RichClient(s5)
+
+
+async def _rich_ensure():
+    return rich
+
+
+s5._ensure_client = _rich_ensure
+asked = {}
+
+
+def on5(e):
+    if e["t"] == "ask":
+        asked["status"] = (read_state("tabR") or {}).get("status")
+        asked["q"] = e["questions"]
+        s5.write(json.dumps({"type": "sdk.answer", "rid": e["rid"], "answers": {"Cor?": "Verde"}}))
+
+
+png = "iVBORw0KGgo="
+s5.write(json.dumps({"type": "sdk.prompt", "text": "veja", "images": [{"media_type": "image/png", "data": png},
+                                                                       {"media_type": "text/html", "data": "x"}]}))
+seen = pump(s5, lambda e: e["t"] == "result", on=on5)
+p0 = rich.prompts[0] if rich.prompts else None
+check(isinstance(p0, list) and len(p0) == 1, "prompt com imagem vai como mensagem stream-json, não str")
+content = (p0[0]["message"]["content"] if isinstance(p0, list) and p0 else [])
+check([c["type"] for c in content] == ["image", "text"], "imagem válida + texto; tipo não-imagem descartado")
+check(any(e["t"] == "user" and e.get("images") == 1 for e in seen), "evento user conta as imagens")
+check(any(e["t"] == "delta" and e["text"] == "pen" for e in seen), "StreamEvent de texto vira delta")
+tool = next((e for e in seen if e["t"] == "tool"), {})
+check(tool.get("diff") == [{"file": "a.py", "old": "x = 1", "new": "x = 2"}], "Edit leva o diff estruturado")
+check(asked.get("status") == "waiting", "AskUserQuestion deixa a aba roxa (waiting)")
+check(asked.get("q", [{}])[0].get("question") == "Cor?", "evento ask leva as perguntas")
+ans = getattr(rich, "answer", None)
+check(type(ans).__name__ == "PermissionResultAllow" and (ans.updated_input or {}).get("answers") == {"Cor?": "Verde"},
+      "resposta volta como updated_input.answers")
+check(any(e["t"] == "result" and e.get("ts") for e in seen), "result leva ts (cache)")
+time.sleep(0.2)
+check((read_state("tabR") or {}).get("status") == "error", "turno com erro deixa a aba vermelha (error)")
+s5.write('{"type": "sdk.hello"}')
+snap = pump(s5, lambda e: e["t"] == "snapshot")
+check(snap and not any(e["t"] == "delta" for e in snap[-1]["events"]), "deltas não entram no snapshot")
+rich.prompts.clear()
+s5.write(json.dumps({"type": "sdk.prompt", "text": "só texto"}))
+pump(s5, lambda e: e["t"] == "ask", on=on5)
+pump(s5, lambda e: e["t"] == "result")
+check(rich.prompts[:1] == ["só texto"], "prompt sem imagem continua str")
+s5.kill()
+
 print(f"\n{PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)

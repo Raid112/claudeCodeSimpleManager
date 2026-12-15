@@ -155,6 +155,8 @@ class WebSocketServer:
             self._handler,
             self.host,
             self.port,
+            # imagem colada numa aba SDK vem em base64 num frame só (o padrão é 1 MiB)
+            max_size=16 * 1024 * 1024,
         )
         # Get the actual port (useful when port=0)
         self._actual_port = self._server.sockets[0].getsockname()[1]

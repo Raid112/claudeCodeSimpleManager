@@ -96,6 +96,25 @@ def _clean_images(raw) -> list:
     return out
 
 
+DIFF_MAX = 6000
+
+
+def _diff_of(name, inp) -> list | None:
+    """Edit/MultiEdit/Write: [{file, old, new}] pro card mostrar o diff (cortado)."""
+    if not isinstance(inp, dict):
+        return None
+    path = str(inp.get("file_path") or inp.get("path") or "")
+    if isinstance(inp.get("old_string"), str) and isinstance(inp.get("new_string"), str):
+        return [{"file": path, "old": inp["old_string"][:DIFF_MAX], "new": inp["new_string"][:DIFF_MAX]}]
+    if isinstance(inp.get("edits"), list):
+        out = [{"file": path, "old": str(e.get("old_string") or "")[:DIFF_MAX], "new": str(e.get("new_string") or "")[:DIFF_MAX]}
+               for e in inp["edits"][:10] if isinstance(e, dict)]
+        return out or None
+    if name == "Write" and isinstance(inp.get("content"), str):
+        return [{"file": path, "old": "", "new": inp["content"][:DIFF_MAX]}]
+    return None
+
+
 async def _image_prompt(text: str, images: list):
     """Mensagem de usuário com blocos de imagem (stream-json), pro client.query."""
     content = [{"type": "image", "source": {"type": "base64", "media_type": im["media_type"], "data": im["data"]}}
@@ -198,6 +217,8 @@ class SdkSession:
                 self._submit(text, images)
         elif kind == "sdk.permission":
             self._loop.call_soon_threadsafe(self._decide, str(msg.get("rid") or ""), str(msg.get("decision") or "deny"))
+        elif kind == "sdk.answer":
+            self._loop.call_soon_threadsafe(self._answer, str(msg.get("rid") or ""), msg.get("answers"))
         elif kind == "sdk.interrupt":
             asyncio.run_coroutine_threadsafe(self._interrupt(), self._loop)
         return True
@@ -333,6 +354,7 @@ class SdkSession:
             setting_sources=["user", "project", "local"],
             permission_mode=self._permission_mode,
             can_use_tool=self._can_use,
+            include_partial_messages=True,
             stderr=lambda line: ui_log.log("sdk.stderr", src="py", session=self.id, line=line[:300]),
             env={"CLAUDEMANAGER_TAB": self.id, "CLAUDEMANAGER_SESSION_KEY": self.session_key},
         )
@@ -361,8 +383,10 @@ class SdkSession:
 
     async def _run_prompt(self, item):
         text, images = (item.get("text") or "", item.get("images") or []) if isinstance(item, dict) else (item, [])
-        self._emit({"t": "user", "text": text[:TEXT_MAX], "images": len(images)} if images
-                   else {"t": "user", "text": text[:TEXT_MAX]})
+        ev = {"t": "user", "text": text[:TEXT_MAX], "ts": time.time()}
+        if images:
+            ev["images"] = len(images)
+        self._emit(ev)
         self._busy = True
         self._last_activity = time.monotonic()
         self._state("UserPromptSubmit")
@@ -388,6 +412,14 @@ class SdkSession:
     def _handle(self, m) -> bool:
         """Traduz uma mensagem do SDK. Devolve True se o turno terminou com erro."""
         name = type(m).__name__
+        if name == "StreamEvent":
+            # include_partial_messages: o texto chega aos pedaços; a mensagem final substitui
+            ev = getattr(m, "event", None) or {}
+            delta = ev.get("delta") or {} if isinstance(ev, dict) else {}
+            if (ev.get("type") == "content_block_delta" and delta.get("type") == "text_delta"
+                    and not getattr(m, "parent_tool_use_id", None) and delta.get("text")):
+                self._emit({"t": "delta", "text": delta["text"]}, keep=False)
+            return False
         if name == "SystemMessage":
             data = getattr(m, "data", {}) or {}
             if getattr(m, "subtype", "") == "init":
@@ -404,8 +436,11 @@ class SdkSession:
                 if bname == "TextBlock" and block.text.strip():
                     self._emit({"t": "text", "text": block.text[:TEXT_MAX], "parent": parent})
                 elif bname == "ToolUseBlock":
-                    self._emit({"t": "tool", "id": block.id, "name": block.name,
-                                "input": _short(block.input), "parent": parent})
+                    ev = {"t": "tool", "id": block.id, "name": block.name, "input": _short(block.input), "parent": parent}
+                    diff = _diff_of(block.name, block.input)
+                    if diff:
+                        ev["diff"] = diff
+                    self._emit(ev)
             if getattr(m, "error", None):
                 self._emit({"t": "error", "text": str(m.error)})
             return False
@@ -420,7 +455,7 @@ class SdkSession:
             return False
         if name == "ResultMessage":
             usage = getattr(m, "usage", None) or {}
-            self._emit({"t": "result", "is_error": bool(m.is_error), "cost": getattr(m, "total_cost_usd", None),
+            self._emit({"t": "result", "ts": time.time(), "is_error": bool(m.is_error), "cost": getattr(m, "total_cost_usd", None),
                         "ms": getattr(m, "duration_ms", None), "turns": getattr(m, "num_turns", None),
                         "cache_read": usage.get("cache_read_input_tokens"),
                         "cache_write": usage.get("cache_creation_input_tokens")})
@@ -457,6 +492,8 @@ class SdkSession:
         fut = asyncio.get_running_loop().create_future()
         suggestions = list(getattr(ctx, "suggestions", None) or [])
         self._pending[rid] = (fut, suggestions)
+        if tool_name == "AskUserQuestion" and isinstance(input_data, dict):
+            return await self._ask_user(rid, fut, input_data)
         self._state("PermissionAsk", tool_name=tool_name)
         self._emit({"t": "perm", "rid": rid, "tool": tool_name, "input": _short(input_data, 4000),
                     "can_always": bool(suggestions)})
@@ -471,6 +508,28 @@ class SdkSession:
         if decision == "always" and suggestions:
             return PermissionResultAllow(updated_permissions=suggestions)
         return PermissionResultAllow()
+
+    async def _ask_user(self, rid, fut, input_data):
+        """AskUserQuestion: o Claude pergunta, a UI mostra as opções (roxo = esperando você).
+        A resposta volta como updated_input.answers, o formato que a tool espera."""
+        from claude_agent_sdk import PermissionResultAllow, PermissionResultDeny
+        self._state("Notification", tool_name="AskUserQuestion")
+        self._emit({"t": "ask", "rid": rid, "questions": input_data.get("questions") or []})
+        try:
+            answer = await fut
+        finally:
+            self._pending.pop(rid, None)
+        self._emit({"t": "perm_done", "rid": rid, "decision": "answered" if isinstance(answer, dict) else "deny"})
+        self._state("PostToolUse", tool_name="AskUserQuestion")
+        if not isinstance(answer, dict):
+            return PermissionResultDeny(message="O usuario dispensou a pergunta.")
+        return PermissionResultAllow(updated_input={**input_data, "answers": answer})
+
+    def _answer(self, rid: str, answers):
+        entry = self._pending.get(rid)
+        if entry and not entry[0].done():
+            ok = isinstance(answers, dict) and answers
+            entry[0].set_result({str(k)[:500]: str(v)[:2000] for k, v in answers.items()} if ok else "deny")
 
     def _decide(self, rid: str, decision: str):
         entry = self._pending.get(rid)
@@ -518,8 +577,12 @@ class SdkSession:
                 elif bt == "image" and role == "user":
                     events.append({"t": "user", "text": "[imagem]"})
                 elif bt == "tool_use":
-                    events.append({"t": "tool", "id": block.get("id"), "name": block.get("name"),
-                                   "input": _short(block.get("input"))})
+                    tev = {"t": "tool", "id": block.get("id"), "name": block.get("name"),
+                           "input": _short(block.get("input"))}
+                    diff = _diff_of(block.get("name"), block.get("input"))
+                    if diff:
+                        tev["diff"] = diff
+                    events.append(tev)
                 elif bt == "tool_result":
                     events.append({"t": "tool_result", "id": block.get("tool_use_id"),
                                    "text": _short(_result_text(block.get("content")), 4000),

@@ -176,7 +176,7 @@ class Bridge:
             if self._toaster is None:
                 self._toaster = WindowsToaster("Claude Manager")
 
-            title = "Sessão pronta" if state == "ready" else "Aguardando permissão"
+            title = {"ready": "Sessão pronta", "error": "Turno terminou com erro"}.get(state, "Aguardando permissão")
             toast = Toast()
             toast.text_fields = [title, tab_name or "Claude"]
             toast.on_activated = lambda _args=None, sid=session_id: self._focus_tab(sid)

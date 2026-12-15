@@ -79,7 +79,7 @@ class Composer {
         if (fileObj.size > 5 * 1024 * 1024) { this._flashStatus('Imagem maior que 5 MB', true); return; }
         const reader = new FileReader();
         reader.onload = () => {
-            const m = /^data:([^;]+);base64,(.*)$/.exec(String(reader.result || ''));
+            const m = /^data:(image\/[a-z0-9.+-]+);base64,([A-Za-z0-9+/=]*)$/.exec(String(reader.result || ''));
             if (!m) return;
             this.images.push({ media_type: m[1], data: m[2] });
             this._renderAttach();
@@ -88,8 +88,29 @@ class Composer {
     }
 
     _renderAttach() {
-        const n = this.images.length;
-        this.attachEl.textContent = n ? '📎 ' + n + (n > 1 ? ' imagens' : ' imagem') : '';
+        // miniaturas com × pra tirar uma; Esc (texto vazio) tira todas
+        this.attachEl.innerHTML = '';
+        this.images.forEach((im, i) => {
+            const box = document.createElement('span');
+            box.style.cssText = 'position:relative;display:inline-block;margin-right:6px;vertical-align:middle';
+            const img = document.createElement('img');
+            img.src = 'data:' + im.media_type + ';base64,' + im.data;
+            img.style.cssText = 'height:34px;max-width:60px;object-fit:cover;border:1px solid var(--border-dim);cursor:zoom-in';
+            img.title = 'Clique para ampliar';
+            img.addEventListener('click', () => {
+                const big = img.style.height === '240px';
+                img.style.height = big ? '34px' : '240px';
+                img.style.maxWidth = big ? '60px' : '480px';
+            });
+            const x = document.createElement('span');
+            x.textContent = '×';
+            x.title = 'Remover';
+            x.style.cssText = 'position:absolute;top:-6px;right:-6px;background:var(--bg-primary);border:1px solid var(--border-dim);border-radius:50%;width:14px;height:14px;line-height:12px;text-align:center;font-size:11px;cursor:pointer';
+            x.addEventListener('click', () => { this.images.splice(i, 1); this._renderAttach(); });
+            box.appendChild(img);
+            box.appendChild(x);
+            this.attachEl.appendChild(box);
+        });
     }
 
     _onKeyDown(e) {
@@ -242,7 +263,9 @@ class Composer {
         }
 
         if (status === 'tooluse') {
-            this.targetEl.textContent = `→ ${name} (aguardando tool-use)`;
+            this.targetEl.textContent = info.instance.acceptsImages
+                ? `→ ${name} (aprove no card acima)`
+                : `→ ${name} (aguardando tool-use)`;
             this.targetEl.className = 'composer-target tooluse';
             this.textareaEl.disabled = true;
             this.sendBtnEl.disabled = true;

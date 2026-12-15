@@ -10,7 +10,7 @@ const SDK_STYLE = `
 .sdk-view { position:absolute; inset:0; display:flex; flex-direction:column; background:var(--bg-primary); font-family:var(--font-mono); font-size:13px; color:var(--text-primary); }
 .sdk-bar { display:flex; align-items:center; gap:10px; padding:4px 10px; border-bottom:1px solid var(--border-dim); color:var(--text-dim); font-size:11px; min-height:24px; }
 .sdk-bar .sdk-busy { color:var(--status-active); }
-.sdk-bar .sdk-ask { color:var(--status-tooluse); }
+.sdk-bar .sdk-asking { color:var(--status-tooluse); }
 .sdk-bar button { margin-left:auto; background:none; border:1px solid var(--border-dim); color:var(--text-secondary); font:inherit; padding:1px 8px; cursor:pointer; }
 .sdk-bar button:hover { border-color:var(--danger); color:var(--danger); }
 .sdk-log { flex:1; overflow-y:auto; padding:10px 14px 30px; }
@@ -36,6 +36,30 @@ const SDK_STYLE = `
 .sdk-meta { color:var(--text-dim); font-size:11px; margin:2px 0 10px; }
 .sdk-err { color:var(--danger); }
 .sdk-img { color:var(--text-dim); font-size:11px; margin-left:6px; }
+.sdk-live { opacity:.9; }
+.sdk-live::after { content:'▍'; color:var(--status-active); animation:sdkBlink 1s steps(2) infinite; }
+@keyframes sdkBlink { 50% { opacity:0; } }
+.sdk-tgroup { margin:4px 0; }
+.sdk-tgroup > summary { cursor:pointer; color:var(--text-dim); font-size:12px; list-style:none; padding:2px 0; }
+.sdk-tgroup > summary::before { content:'▸ '; }
+.sdk-tgroup[open] > summary::before { content:'▾ '; }
+.sdk-diff { margin:4px 0 0; font-size:12px; max-height:360px; overflow:auto; }
+.sdk-diff .f { color:var(--text-secondary); margin-top:4px; }
+.sdk-diff pre { margin:0; padding:2px 6px; white-space:pre-wrap; word-break:break-word; }
+.sdk-diff .del { background:rgba(255,80,80,.12); color:#ff9d9d; }
+.sdk-diff .add { background:rgba(0,255,136,.10); color:#8dffc4; }
+.sdk-q { margin:8px 0; border:1px solid var(--status-waiting); padding:6px 10px; }
+.sdk-q .q { color:var(--status-waiting); margin:6px 0 4px; }
+.sdk-q .q small { color:var(--text-dim); margin-left:6px; }
+.sdk-q label { display:block; cursor:pointer; padding:2px 0; }
+.sdk-q label small { color:var(--text-dim); margin-left:8px; }
+.sdk-q input[type=text] { background:var(--bg-tertiary); border:1px solid var(--border-dim); color:var(--text-primary); font:inherit; padding:2px 6px; width:60%; }
+.sdk-q button { margin:6px 8px 0 0; background:none; border:1px solid var(--border-dim); color:var(--text-primary); font:inherit; padding:2px 10px; cursor:pointer; }
+.sdk-q button.allow:hover { border-color:var(--status-ready); color:var(--status-ready); }
+.sdk-q.done { border-color:var(--border-dim); opacity:.6; }
+.sdk-cache { color:var(--text-dim); }
+.sdk-cache.low { color:var(--status-tooluse); }
+.sdk-cache.gone { color:var(--danger); }
 `;
 
 function sdkEsc(s) {
@@ -84,13 +108,18 @@ class SdkTerminalInstance extends TerminalInstance {
         if (this._scrollBtn) this._scrollBtn.style.display = 'none';
         const root = document.createElement('div');
         root.className = 'sdk-view';
-        root.innerHTML = '<div class="sdk-bar"><span class="sdk-state">SDK</span><span class="sdk-info"></span><button type="button" title="Interromper o turno">■ parar</button></div><div class="sdk-log"></div>';
+        root.innerHTML = '<div class="sdk-bar"><span class="sdk-state">SDK</span><span class="sdk-info"></span><span class="sdk-cache"></span><button type="button" title="Interromper o turno">■ parar</button></div><div class="sdk-log"></div>';
         this.container.appendChild(root);
         const sdk = {
             root,
             log: root.querySelector('.sdk-log'),
             state: root.querySelector('.sdk-state'),
             info: root.querySelector('.sdk-info'),
+            cache: root.querySelector('.sdk-cache'),
+            live: null,          // bolha do texto chegando (deltas)
+            liveText: '',
+            liveRaf: 0,
+            group: null,         // grupo de tools seguidas aberto
             tools: new Map(),
             perms: new Map(),
             busy: false,
@@ -113,6 +142,7 @@ class SdkTerminalInstance extends TerminalInstance {
             new ResizeObserver(() => { if (sdk.stick) this._toBottom(); }).observe(log);
         }
         this._sdk = sdk;
+        this._cacheTimer = setInterval(() => this._renderCache(), 30000);
         return sdk;
     }
 
@@ -130,6 +160,7 @@ class SdkTerminalInstance extends TerminalInstance {
 
     _append(el, parent) {
         const v = this._view();
+        if (!parent && !el.classList.contains('sdk-tool')) this._closeGroup();
         (parent || v.log).appendChild(el);
         if (v.stick) this._toBottom();
         return el;
@@ -151,8 +182,136 @@ class SdkTerminalInstance extends TerminalInstance {
     _renderBar() {
         const v = this._view();
         const asking = [...v.perms.values()].some((p) => !p.done);
-        v.state.className = 'sdk-state ' + (asking ? 'sdk-ask' : v.busy ? 'sdk-busy' : '');
-        v.state.textContent = asking ? '● aguardando aprovação' : v.busy ? '● trabalhando' : 'SDK';
+        const question = [...v.perms.values()].some((p) => !p.done && p.el.classList.contains('sdk-q'));
+        v.state.className = 'sdk-state ' + (asking ? 'sdk-asking' : v.busy ? 'sdk-busy' : '');
+        v.state.textContent = question ? '● pergunta pra você' : asking ? '● aguardando aprovação' : v.busy ? '● trabalhando' : 'SDK';
+    }
+
+    /** Tools seguidas viram um grupo: "4 ferramentas: Bash ×3 · Read". Fecha sozinho quando
+     *  algo que não é tool entra depois, se tiver 3 ou mais. */
+    _toolInGroup(card) {
+        const v = this._view();
+        if (!v.group) {
+            const g = document.createElement('details');
+            g.className = 'sdk-tgroup';
+            g.open = true;
+            g.innerHTML = '<summary></summary>';
+            v.log.appendChild(g);
+            v.group = { el: g, cards: [] };
+        }
+        v.group.cards.push(card);
+        v.group.el.appendChild(card);
+        this._renderGroup(v.group);
+        if (v.stick) this._toBottom();
+    }
+
+    _renderGroup(g) {
+        if (!g) return;
+        const counts = new Map();
+        let running = 0, errors = 0;
+        g.cards.forEach((c) => {
+            const n = c.dataset.name || '?';
+            counts.set(n, (counts.get(n) || 0) + 1);
+            if (!c.classList.contains('ok') && !c.classList.contains('err')) running++;
+            if (c.classList.contains('err')) errors++;
+        });
+        const parts = [...counts].map(([n, k]) => k > 1 ? n + ' ×' + k : n).join(' · ');
+        const st = running ? ' (' + running + ' rodando)' : errors ? ' (' + errors + ' com erro)' : '';
+        g.el.querySelector('summary').textContent = g.cards.length + (g.cards.length > 1 ? ' ferramentas: ' : ' ferramenta: ') + parts + st;
+    }
+
+    _closeGroup() {
+        const v = this._view();
+        const g = v.group;
+        if (!g) return;
+        v.group = null;
+        if (g.cards.length >= 3) g.el.open = false;
+    }
+
+    _renderLive() {
+        const v = this._view();
+        v.liveRaf = 0;
+        if (!v.live) return;
+        v.live.innerHTML = sdkMarkdown(v.liveText);
+        if (v.stick) this._toBottom();
+    }
+
+    _dropLive() {
+        const v = this._view();
+        if (v.live) v.live.remove();
+        v.live = null;
+        v.liveText = '';
+    }
+
+    /** Cache do prompt (TTL 1h nas abas SDK) contado da última chamada à API. */
+    _renderCache() {
+        const v = this._sdk;
+        if (!v) return;
+        const left = this.cacheRemainingMs;
+        if (left == null) { v.cache.textContent = ''; return; }
+        if (left <= 0) { v.cache.textContent = 'cache expirado'; v.cache.className = 'sdk-cache gone'; return; }
+        const min = Math.ceil(left / 60000);
+        v.cache.textContent = 'cache ' + min + 'min';
+        v.cache.title = 'Prompt cache expira às ' + new Date(Date.now() + left).toLocaleTimeString().slice(0, 5);
+        v.cache.className = 'sdk-cache' + (min <= 10 ? ' low' : '');
+    }
+
+    _stamp(ts) {
+        if (!ts) return;
+        const ms = ts * 1000;
+        if (!this.lastUserMessageTime || ms > this.lastUserMessageTime) this.lastUserMessageTime = ms;
+        this._renderCache();
+    }
+
+    /** O estado no backend já foi escrito antes do evento: puxa agora em vez de esperar o poll. */
+    _kickStatus() {
+        if (this._kickT) return;
+        this._kickT = setTimeout(() => { this._kickT = 0; if (window.app) window.app.refreshStatus(); }, 50);
+    }
+
+    _diffHtml(diff) {
+        return '<div class="sdk-diff">' + diff.map((d) => {
+            const del = d.old ? '<pre class="del">' + sdkEsc(d.old.split('\n').map((l) => '- ' + l).join('\n')) + '</pre>' : '';
+            const add = d.new ? '<pre class="add">' + sdkEsc(d.new.split('\n').map((l) => '+ ' + l).join('\n')) + '</pre>' : '';
+            return '<div class="f">' + sdkEsc(d.file) + '</div>' + del + add;
+        }).join('') + '</div>';
+    }
+
+    _askCard(ev) {
+        const v = this._view();
+        const qs = Array.isArray(ev.questions) ? ev.questions : [];
+        const d = this._div('sdk-q', '');
+        let html = '';
+        qs.forEach((q, qi) => {
+            const multi = !!q.multiSelect;
+            html += '<div class="q">' + sdkEsc(q.question) + (q.header ? '<small>' + sdkEsc(q.header) + '</small>' : '') + '</div>';
+            (q.options || []).forEach((o) => {
+                html += '<label><input type="' + (multi ? 'checkbox' : 'radio') + '" name="q' + qi + '" value="' + sdkEsc(o.label) + '"> '
+                    + sdkEsc(o.label) + (o.description ? '<small>' + sdkEsc(o.description) + '</small>' : '') + '</label>';
+            });
+            html += '<label>outro: <input type="text" data-q="' + qi + '" placeholder="resposta livre"></label>';
+        });
+        html += '<button type="button" class="allow" data-a="send">Responder</button><button type="button" data-a="skip">Dispensar</button>';
+        d.innerHTML = html;
+        const rec = { el: d, done: false };
+        v.perms.set(ev.rid, rec);
+        d.querySelector('[data-a=send]').addEventListener('click', () => {
+            if (rec.done) return;
+            const answers = {};
+            qs.forEach((q, qi) => {
+                const free = d.querySelector('input[type=text][data-q="' + qi + '"]').value.trim();
+                const picked = [...d.querySelectorAll('input[name="q' + qi + '"]:checked')].map((i) => i.value);
+                if (free) picked.push(free);
+                if (picked.length) answers[q.question] = picked.join(', ');
+            });
+            if (!Object.keys(answers).length) return;
+            this._send({ type: 'sdk.answer', rid: ev.rid, answers });
+        });
+        d.querySelector('[data-a=skip]').addEventListener('click', () => {
+            if (!rec.done) this._send({ type: 'sdk.permission', rid: ev.rid, decision: 'deny' });
+        });
+        this._append(d);
+        this._renderBar();
     }
 
     _sdkEvent(ev) {
@@ -163,6 +322,9 @@ class SdkTerminalInstance extends TerminalInstance {
             v.log.innerHTML = '';
             v.tools.clear();
             v.perms.clear();
+            v.group = null;
+            v.live = null;
+            v.liveText = '';
             (ev.events || []).forEach((e) => this._sdkEvent(e));
             this._setBusy(!!ev.busy);
             v.stick = true;
@@ -170,11 +332,22 @@ class SdkTerminalInstance extends TerminalInstance {
             break;
         case 'user':
             this._view().stick = true;
+            this._dropLive();
+            this._stamp(ev.ts);
             this._append(this._div('sdk-msg sdk-user', sdkEsc(ev.text)
                 + (ev.images ? '<span class="sdk-img">📎 ' + ev.images + (ev.images > 1 ? ' imagens' : ' imagem') + '</span>' : '')));
             this._setBusy(true);
             break;
+        case 'delta':
+            if (!v.live) {
+                v.live = this._div('sdk-msg sdk-text sdk-live', '');
+                this._append(v.live);
+            }
+            v.liveText += ev.text || '';
+            if (!v.liveRaf) v.liveRaf = requestAnimationFrame(() => this._renderLive());
+            break;
         case 'text': {
+            if (!ev.parent) this._dropLive();
             const d = this._div('sdk-msg sdk-text' + (ev.parent ? ' sdk-sub' : ''), sdkMarkdown(ev.text));
             this._append(d);
             break;
@@ -182,10 +355,16 @@ class SdkTerminalInstance extends TerminalInstance {
         case 'tool': {
             const d = document.createElement('details');
             d.className = 'sdk-tool' + (ev.parent ? ' sdk-sub' : '');
+            d.dataset.name = ev.name || '?';
             const input = String(ev.input || '');
-            d.innerHTML = '<summary><span class="sdk-tname">' + sdkEsc(ev.name) + '</span> ' + sdkEsc(input.slice(0, 140)) + '</summary><pre class="sdk-in">' + sdkEsc(input) + '</pre>';
+            const diff = Array.isArray(ev.diff) && ev.diff.length ? ev.diff : null;
+            const head = diff ? (diff[0].file || '') : input.slice(0, 140);
+            d.innerHTML = '<summary><span class="sdk-tname">' + sdkEsc(ev.name) + '</span> ' + sdkEsc(head) + '</summary>'
+                + (diff ? this._diffHtml(diff) : '<pre class="sdk-in">' + sdkEsc(input) + '</pre>');
+            if (diff) d.open = true;
             v.tools.set(ev.id, d);
-            this._append(d);
+            if (!ev.parent) this._dropLive();
+            this._toolInGroup(d);
             break;
         }
         case 'tool_result': {
@@ -195,6 +374,7 @@ class SdkTerminalInstance extends TerminalInstance {
             const pre = document.createElement('pre');
             pre.textContent = ev.text || '';
             d.appendChild(pre);
+            if (v.group && v.group.cards.includes(d)) this._renderGroup(v.group);
             break;
         }
         case 'perm': {
@@ -210,21 +390,31 @@ class SdkTerminalInstance extends TerminalInstance {
             }));
             this._append(d);
             this._renderBar();
+            this._kickStatus();
             break;
         }
+        case 'ask':
+            this._askCard(ev);
+            this._kickStatus();
+            break;
         case 'perm_done': {
             const rec = v.perms.get(ev.rid);
             if (rec) {
                 rec.done = true;
                 rec.el.classList.add('done');
                 rec.el.querySelectorAll('button').forEach((b) => { b.disabled = true; });
-                const label = { allow: 'permitido', always: 'sempre permitido', deny: 'negado' }[ev.decision] || ev.decision;
-                rec.el.querySelector('.sdk-ptitle').textContent += '  ' + label;
+                rec.el.querySelectorAll('input').forEach((i) => { i.disabled = true; });
+                const label = { allow: 'permitido', always: 'sempre permitido', deny: 'negado', answered: 'respondido' }[ev.decision] || ev.decision;
+                const title = rec.el.querySelector('.sdk-ptitle') || rec.el.querySelector('.q');
+                if (title) title.textContent += '  ' + label;
             }
             this._renderBar();
+            this._kickStatus();
             break;
         }
         case 'result': {
+            this._dropLive();
+            this._stamp(ev.ts);
             const bits = [];
             if (ev.ms != null) bits.push((ev.ms / 1000).toFixed(1) + 's');
             if (ev.turns != null) bits.push(ev.turns + ' passos');
@@ -232,6 +422,7 @@ class SdkTerminalInstance extends TerminalInstance {
             if (ev.is_error) bits.push('erro');
             this._append(this._div('sdk-meta' + (ev.is_error ? ' sdk-err' : ''), sdkEsc(bits.join(' · '))));
             this._setBusy(false);
+            this._kickStatus();
             break;
         }
         case 'task':
@@ -276,6 +467,12 @@ class SdkTerminalInstance extends TerminalInstance {
 
     sendPaste(text) {
         return this.sendComposerText(text);
+    }
+
+    dispose() {
+        clearInterval(this._cacheTimer);
+        clearTimeout(this._kickT);
+        super.dispose();
     }
 
     fit() {

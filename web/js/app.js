@@ -731,12 +731,12 @@ class App {
             instance._lastStateTs = ts;
             if (state === 'ready') {
                 TerminalInstance.playReadySound();
-            } else if (state === 'tooluse' || state === 'waiting') {
+            } else if (state === 'tooluse' || state === 'waiting' || state === 'error') {
                 TerminalInstance.playToolUseSound();
             }
             // Toast only when the window is in the background — sound covers the
             // foreground case and the toast would be redundant noise.
-            if ((state === 'ready' || state === 'tooluse') && !document.hasFocus()) {
+            if ((state === 'ready' || state === 'tooluse' || state === 'error') && !document.hasFocus()) {
                 try {
                     window.pywebview.api.notify_state(id, this.getDisplayName(id), state);
                 } catch (e) { /* notifications are best-effort */ }

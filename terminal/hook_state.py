@@ -46,8 +46,11 @@ def _derive_status(event_name: str, prev_event: str | None) -> str | None:
 
     Returns None for events we don't track (keep prior state untouched).
     """
-    if event_name in ("Stop", "StopFailure"):
+    if event_name == "Stop":
         return "ready"
+    if event_name == "StopFailure":
+        # turno terminou com erro (API, limite, crash): vermelho em vez do verde de pronto
+        return "error"
     if event_name in ("UserPromptSubmit", "PreToolUse", "PostToolUse"):
         return "running"
     if event_name == "PermissionAsk":
