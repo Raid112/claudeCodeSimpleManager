@@ -21,6 +21,8 @@ const liveBefore = document.querySelectorAll('.sdk-live').length;
 t._sdkEvent({t:'text', text:'parcial final'});
 t._sdkEvent({t:'tool', id:'a', name:'Bash', input:'{"command":"ls"}'});
 t._sdkEvent({t:'tool', id:'b', name:'Bash', input:'{"command":"pwd"}'});
+t._sdkEvent({t:'perm', rid:'p1', tool:'Bash', input:'pwd', can_always:true});
+t._sdkEvent({t:'perm_done', rid:'p1', decision:'allow'});
 t._sdkEvent({t:'tool', id:'c', name:'Edit', input:'{}', diff:[{file:'a.py', old:'x = 1', new:'x = 2\n<b>'}]});
 t._sdkEvent({t:'tool_result', id:'a', text:'ok'});
 t._sdkEvent({t:'tool_result', id:'b', text:'boom', is_error:true});
@@ -35,6 +37,7 @@ const res = {
   liveBefore, liveAfter: document.querySelectorAll('.sdk-live').length,
   texts: [...document.querySelectorAll('.sdk-text')].map(e => e.textContent),
   groups: document.querySelectorAll('.sdk-tgroup').length,
+  sumGroupAfterPerm: document.querySelector('.sdk-tgroup summary').textContent,
   groupOpen: document.querySelector('.sdk-tgroup').open,
   sumRunning, sumAfter: document.querySelector('.sdk-tgroup summary').textContent,
   diffAdd: document.querySelector('.sdk-diff .add').innerHTML,

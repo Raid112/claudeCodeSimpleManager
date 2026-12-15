@@ -40,6 +40,8 @@ check(r.get("liveBefore") == 1 and r.get("liveAfter") == 0, "deltas viram uma bo
 check(r.get("texts") == ["velho ok", "parcial final"], "texto final substitui o parcial, sem duplicar")
 check(r.get("groups") == 1 and r.get("groupOpen") is False, "3 tools seguidas viram um grupo, fechado depois")
 check("Bash ×2" in (r.get("sumAfter") or ""), "resumo do grupo conta por tool")
+check(r.get("groups") == 1, "card de permissão no meio não quebra o grupo")
+check("(1 rodando)" in (r.get("sumAfter") or "") and "erro" not in (r.get("sumAfter") or ""), "resultado depois da permissão ainda atualiza o grupo")
 check(r.get("diffAdd") == "+ x = 2\n+ &lt;b&gt;", "diff renderiza linhas + e escapa HTML")
 check(r.get("barAsk") == "● pergunta pra você" and r.get("barAfter") == "SDK", "barra mostra a pergunta e volta depois")
 check(r.get("sent") == [{"type": "sdk.answer", "rid": "r1", "answers": {"Cor?": "Verde"}}], "Responder manda sdk.answer com a opção")

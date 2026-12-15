@@ -388,6 +388,7 @@ class SdkSession:
             ev["images"] = len(images)
         self._emit(ev)
         self._busy = True
+        self._interrupted = False
         self._last_activity = time.monotonic()
         self._state("UserPromptSubmit")
         failed = False
@@ -407,6 +408,7 @@ class SdkSession:
         finally:
             self._busy = False
             self._last_activity = time.monotonic()
+            failed = failed and not getattr(self, "_interrupted", False)
             self._state("StopFailure" if failed else "Stop", error=failed)
 
     def _handle(self, m) -> bool:
@@ -543,6 +545,7 @@ class SdkSession:
                 fut.set_result("deny")
         if client is not None and self._busy:
             try:
+                self._interrupted = True   # parar não é erro: fica verde, não vermelho
                 await client.interrupt()
                 self._emit({"t": "status", "text": "interrompido"})
             except Exception as exc:

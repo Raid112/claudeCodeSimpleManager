@@ -1357,5 +1357,5 @@ body.col-resizing {
 
 /* ditado: vermelho gravando, azul transcrevendo */
 .composer-mic-btn { margin-right: 6px; }
-.composer-mic-btn.rec { border-color: var(--danger); color: var(--danger); animation: tooluse-pulse 1.5s ease-in-out infinite; }
+.composer-mic-btn.rec { border-color: var(--danger); color: var(--danger); background: rgba(255, 80, 80, 0.15); }
 .composer-mic-btn.busy { border-color: var(--status-active); color: var(--status-active); }

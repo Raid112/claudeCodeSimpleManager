@@ -31,8 +31,13 @@ def _cuda_dlls() -> None:
         if spec and spec.origin:
             lib = os.path.join(os.path.dirname(spec.origin), "lib")
             if os.path.isdir(lib):
-                os.add_dll_directory(lib)
-                os.environ["PATH"] = lib + os.pathsep + os.environ.get("PATH", "")
+                # carrega pelo caminho: o LoadLibrary por nome do ctranslate2 acha o já carregado,
+                # sem mexer no PATH que as abas abertas depois herdariam
+                import ctypes
+                import glob
+                for pat in ("cublasLt64_*.dll", "cublas64_*.dll", "cudnn64_*.dll"):
+                    for dll in glob.glob(os.path.join(lib, pat)):
+                        ctypes.WinDLL(dll)
     except Exception:
         pass
 

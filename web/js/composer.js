@@ -50,7 +50,7 @@ class Composer {
         // Ctrl+Shift+Espaço em qualquer lugar (capture: antes do xterm)
         document.addEventListener('keydown', (e) => {
             if (e.ctrlKey && e.shiftKey && e.code === 'Space') { e.preventDefault(); e.stopPropagation(); this.toggleDictation(); }
-            else if (e.key === 'Escape' && this._dictState === 'rec') { this._cancelDictation(); }
+            else if (e.key === 'Escape' && this._dictState === 'rec') { e.preventDefault(); e.stopPropagation(); this._cancelDictation(); }
         }, true);
     }
 
@@ -133,6 +133,9 @@ class Composer {
     _addImage(fileObj) {
         if (this.images.length >= 8) { this._flashStatus('Máximo de 8 imagens', true); return; }
         if (fileObj.size > 5 * 1024 * 1024) { this._flashStatus('Imagem maior que 5 MB', true); return; }
+        // tudo vai num frame do websocket (max_size 16 MiB): base64 somado até ~12 MB
+        const used = this.images.reduce((n, im) => n + im.data.length, 0);
+        if (used + fileObj.size * 4 / 3 > 12 * 1024 * 1024) { this._flashStatus('Imagens demais pra uma mensagem (12 MB)', true); return; }
         const reader = new FileReader();
         reader.onload = () => {
             const m = /^data:(image\/[a-z0-9.+-]+);base64,([A-Za-z0-9+/=]*)$/.exec(String(reader.result || ''));

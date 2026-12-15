@@ -129,7 +129,7 @@ class SdkTerminalInstance extends TerminalInstance {
             const sel = String(window.getSelection() || '');
             if (sel) { try { navigator.clipboard.writeText(sel); } catch (err) { /* sem clipboard */ } return; }
             // clique sem seleção (fora de botão/detalhe) = começar a digitar
-            if (!e.target.closest('button, summary, a')) this.focus();
+            if (!e.target.closest('button, summary, a, input, label, textarea, .sdk-q, .sdk-perm')) this.focus();
         });
         // gruda no fim enquanto o usuário não rolar pra cima
         sdk.stick = true;
@@ -160,7 +160,8 @@ class SdkTerminalInstance extends TerminalInstance {
 
     _append(el, parent) {
         const v = this._view();
-        if (!parent && !el.classList.contains('sdk-tool')) this._closeGroup();
+        // card de permissão/pergunta não quebra o grupo: a tool dele continua lá dentro
+        if (!parent && /\bsdk-(user|text|meta|err)\b/.test(el.className)) this._closeGroup();
         (parent || v.log).appendChild(el);
         if (v.stick) this._toBottom();
         return el;
@@ -200,6 +201,7 @@ class SdkTerminalInstance extends TerminalInstance {
             v.group = { el: g, cards: [] };
         }
         v.group.cards.push(card);
+        card._group = v.group;
         v.group.el.appendChild(card);
         this._renderGroup(v.group);
         if (v.stick) this._toBottom();
@@ -374,7 +376,7 @@ class SdkTerminalInstance extends TerminalInstance {
             const pre = document.createElement('pre');
             pre.textContent = ev.text || '';
             d.appendChild(pre);
-            if (v.group && v.group.cards.includes(d)) this._renderGroup(v.group);
+            if (d._group) this._renderGroup(d._group);
             break;
         }
         case 'perm': {
