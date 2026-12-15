@@ -1354,3 +1354,8 @@ body.col-resizing {
 .tab:not(.active).status-error { box-shadow: inset 0 -2px 0 var(--danger); }
 .d-error, .rail-dot.d-error { background: var(--danger); box-shadow: 0 0 6px var(--danger); }
 .group-badge.error { background: var(--danger); color: var(--bg-primary); }
+
+/* ditado: vermelho gravando, azul transcrevendo */
+.composer-mic-btn { margin-right: 6px; }
+.composer-mic-btn.rec { border-color: var(--danger); color: var(--danger); animation: tooluse-pulse 1.5s ease-in-out infinite; }
+.composer-mic-btn.busy { border-color: var(--status-active); color: var(--status-active); }

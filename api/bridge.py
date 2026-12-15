@@ -306,6 +306,34 @@ class Bridge:
         except Exception:  # noqa: BLE001
             return False
 
+    # ---------- ditado (terminal/dictation.py) ----------
+    def _dictation(self):
+        d = getattr(self, "_dict", None)
+        if d is None:
+            from terminal.dictation import Dictation
+            cfg = _load_config().get("dictation") or {}
+            d = self._dict = Dictation(model=cfg.get("model") or "small", language=cfg.get("language") or "pt")
+        return d
+
+    def dictation_start(self) -> dict:
+        try:
+            return self._dictation().start()
+        except Exception as exc:  # noqa: BLE001  (sem microfone, sounddevice ausente...)
+            return {"ok": False, "error": repr(exc)[:300]}
+
+    def dictation_stop(self) -> dict:
+        try:
+            return self._dictation().stop()
+        except Exception as exc:  # noqa: BLE001
+            return {"text": "", "error": repr(exc)[:300]}
+
+    def dictation_cancel(self) -> bool:
+        try:
+            self._dictation().cancel()
+            return True
+        except Exception:  # noqa: BLE001
+            return False
+
     def get_composer_history(self) -> list:
         config = _load_config()
         return config.get("composer_history", [])

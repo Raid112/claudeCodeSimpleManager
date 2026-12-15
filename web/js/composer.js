@@ -45,6 +45,62 @@ class Composer {
         this.textareaEl.addEventListener('dragover', (e) => { if (this._imageTarget()) e.preventDefault(); });
         this.textareaEl.addEventListener('drop', (e) => this._onDrop(e));
         this.sendBtnEl.addEventListener('click', () => this._send());
+        this.micBtnEl = document.getElementById('composer-mic-btn');
+        if (this.micBtnEl) this.micBtnEl.addEventListener('click', () => this.toggleDictation());
+        // Ctrl+Shift+Espaço em qualquer lugar (capture: antes do xterm)
+        document.addEventListener('keydown', (e) => {
+            if (e.ctrlKey && e.shiftKey && e.code === 'Space') { e.preventDefault(); e.stopPropagation(); this.toggleDictation(); }
+            else if (e.key === 'Escape' && this._dictState === 'rec') { this._cancelDictation(); }
+        }, true);
+    }
+
+    /** Ditado: grava no Python, transcreve local (faster-whisper) e insere no cursor. */
+    async toggleDictation() {
+        const api = window.pywebview && window.pywebview.api;
+        if (!api || !api.dictation_start) { this._flashStatus('Ditado pede reiniciar o app', true); return; }
+        if (this._dictState === 'busy') return;
+        if (this._dictState !== 'rec') {
+            const r = await api.dictation_start();
+            if (!r || r.ok === false) { this._flashStatus('Microfone: ' + ((r && r.error) || 'falhou'), true); return; }
+            this._setDict('rec');
+            this.statusEl.textContent = '● gravando... (clique no 🎤 ou Ctrl+Shift+Espaço)';
+            return;
+        }
+        this._setDict('busy');
+        this.statusEl.textContent = 'transcrevendo...';
+        let r = null;
+        try { r = await api.dictation_stop(); } catch (e) { r = { error: String(e) }; }
+        this._setDict('');
+        this.statusEl.textContent = '';
+        if (r && r.error) { this._flashStatus('Ditado: ' + r.error, true); return; }
+        const text = (r && r.text) || '';
+        if (!text) { this._flashStatus('Nada reconhecido', true); return; }
+        this._insertAtCursor(text);
+    }
+
+    async _cancelDictation() {
+        try { await window.pywebview.api.dictation_cancel(); } catch (e) { /* */ }
+        this._setDict('');
+        this._flashStatus('Ditado cancelado', false);
+    }
+
+    _setDict(state) {
+        this._dictState = state;
+        if (!this.micBtnEl) return;
+        this.micBtnEl.classList.toggle('rec', state === 'rec');
+        this.micBtnEl.classList.toggle('busy', state === 'busy');
+    }
+
+    _insertAtCursor(text) {
+        const ta = this.textareaEl;
+        if (ta.disabled) { ta.value += (ta.value && !/\s$/.test(ta.value) ? ' ' : '') + text; return; }
+        const s = ta.selectionStart, e = ta.selectionEnd;
+        const before = ta.value.slice(0, s), after = ta.value.slice(e);
+        const sep = before && !/\s$/.test(before) ? ' ' : '';
+        ta.value = before + sep + text + after;
+        const pos = (before + sep + text).length;
+        ta.focus();
+        ta.setSelectionRange(pos, pos);
     }
 
     /** A aba ativa aceita imagem (aba SDK)? */
