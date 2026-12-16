@@ -33,6 +33,8 @@ from terminal.hook_state import write_event
 from terminal import ui_log
 
 IDLE_RELEASE_S = 600      # sem turno por 10 min: o processo claude sai, o proximo prompt faz resume
+BG_SETTLE_S = 8           # último agent acabou e o CLI não abriu turno: a aba fica pronta depois disso
+TASK_DONE = {"completed", "failed", "stopped", "killed"}
 HISTORY_MAX = 1500        # eventos guardados pra repintar a aba ao reconectar
 SNAPSHOT_MAX = 600
 TEXT_MAX = 20000
@@ -70,6 +72,17 @@ def _transcript_exists(session_id: str) -> bool:
     import glob
     root = os.path.join(os.path.expanduser("~"), ".claude", "projects")
     return bool(glob.glob(os.path.join(glob.escape(root), "*", glob.escape(session_id) + ".jsonl")))
+
+
+def _user_settings_env(key: str):
+    """Valor de env.<key> no ~/.claude/settings.json (None se não houver ou não abrir)."""
+    try:
+        with open(os.path.join(os.path.expanduser("~"), ".claude", "settings.json"), encoding="utf-8") as f:
+            env = (json.load(f) or {}).get("env") or {}
+        value = env.get(key)
+        return str(value) if value is not None else None
+    except (OSError, ValueError, AttributeError):
+        return None
 
 
 def _strip_terminal_input(data: str) -> str:
@@ -146,8 +159,10 @@ class SdkSession:
         self.usage = None
         # Aba restaurada que nunca recebeu prompt não tem transcript: resume falharia.
         self._resume = bool(resume) and _transcript_exists(self.claude_session_id)
-        self._permission_mode = options.get("permission_mode") or "default"
-        self._code_mode = options.get("code_mode", True)
+        # Nada aqui sobrescreve o settings.json por padrão: a aba SDK tem que ser o mesmo Claude
+        # Code do TUI. None = o CLI decide (defaultMode, env do Code Mode); o init devolve o modo.
+        self._permission_mode = options.get("permission_mode") if options.get("permission_mode") in PERMISSION_MODES else None
+        self._code_mode = options.get("code_mode") if isinstance(options.get("code_mode"), bool) else None
         self._model = options.get("model") or None
         self._effort = options.get("effort") if options.get("effort") in EFFORTS else None
         self._reconnect = False
@@ -167,6 +182,16 @@ class SdkSession:
         self._lock = threading.Lock()
         self._client = None
         self._busy = False
+        # Leitura contínua (medido 2026-12-16): com agent em background o ResultMessage do turno
+        # chega logo depois do disparo, e quando o agent acaba o CLI abre um turno SOZINHO (init →
+        # assistant → result) sem query nenhuma. Só ler dentro do prompt perdia esse turno e
+        # desalinhava o próximo. _bg = agents vivos (background_tasks_changed, a lista do CLI).
+        self._reader = None
+        self._reader_client = None
+        self._turn = None
+        self._turn_failed = False
+        self._bg: dict[str, str] = {}
+        self._stop_owed = False
         self._pending: dict[str, tuple] = {}
         self._last_activity = time.monotonic()
         self._closed = False
@@ -214,11 +239,13 @@ class SdkSession:
         if kind == "sdk.hello":
             with self._lock:
                 snap = list(self._history[-SNAPSHOT_MAX:])
-                self._out.append(json.dumps({"t": "snapshot", "events": snap, "busy": self._busy},
-                                            ensure_ascii=False))
+                self._out.append(json.dumps({"t": "snapshot", "events": snap, "busy": self._busy or bool(self._bg),
+                                             "bg": len(self._bg)}, ensure_ascii=False))
             self._emit(dict(self._config(), t="config"), keep=False)
             if self._ctx:
                 self._emit(dict(self._ctx, t="ctx"), keep=False)
+            elif self._client is not None and not self._busy:
+                asyncio.run_coroutine_threadsafe(self._context_usage(self._client), self._loop)
         elif kind == "sdk.config":
             asyncio.run_coroutine_threadsafe(self._configure(msg), self._loop)
         elif kind == "sdk.prompt":
@@ -328,6 +355,12 @@ class SdkSession:
         finally:
             if self._client is not None:
                 await self._release(None)
+            # leitor e settle ainda pendurados: cancela e espera, senão o close do loop reclama
+            others = [t for t in asyncio.all_tasks(self._loop) if t is not asyncio.current_task()]
+            for t in others:
+                t.cancel()
+            if others:
+                await asyncio.wait(others, timeout=2)
             self._loop.stop()
 
     async def _work(self):
@@ -335,7 +368,7 @@ class SdkSession:
             try:
                 item = await asyncio.wait_for(self._queue.get(), timeout=30)
             except asyncio.TimeoutError:
-                if (self._client is not None and not self._busy and not self._pending
+                if (self._client is not None and not self._busy and not self._pending and not self._bg
                         and time.monotonic() - self._last_activity > IDLE_RELEASE_S):
                     await self._release("processo liberado (ocioso); o proximo prompt retoma a sessao")
                 continue
@@ -345,7 +378,15 @@ class SdkSession:
 
     async def _release(self, note: str | None):
         client, self._client = self._client, None
+        reader, self._reader = self._reader, None
+        if reader is not None and not reader.done() and reader is not asyncio.current_task():
+            reader.cancel()
         if client is not None:
+            # processo foi embora: agent em background morre junto
+            if self._bg:
+                self._bg = {}
+                self._emit_busy()
+            self._pay_stop()
             try:
                 await client.disconnect()
             except Exception as exc:
@@ -362,15 +403,25 @@ class SdkSession:
         kwargs = dict(
             cwd=self.path,
             cli_path=cli,
-            setting_sources=["user", "project", "local"],
-            permission_mode=self._permission_mode,
+            # system_prompt None faz o SDK mandar --system-prompt "" (sessão sem o prompt do
+            # Claude Code: sem output style, sem env). O preset não manda flag nenhuma = o do CLI.
+            # setting_sources fica de fora pelo mesmo motivo: sem flag o CLI carrega o que carrega no TUI.
+            system_prompt={"type": "preset", "preset": "claude_code"},
             can_use_tool=self._can_use,
             include_partial_messages=True,
             stderr=lambda line: ui_log.log("sdk.stderr", src="py", session=self.id, line=line[:300]),
             env={"CLAUDEMANAGER_TAB": self.id, "CLAUDEMANAGER_SESSION_KEY": self.session_key},
         )
-        if self._code_mode:
-            kwargs["settings"] = json.dumps({"env": {"CLAUDE_CODE_EXPERIMENTAL_CODE_MODE": "1"}})
+        if self._permission_mode:
+            kwargs["permission_mode"] = self._permission_mode
+        code_mode = self._code_mode
+        if code_mode is None:
+            # Medido (2026-12-16): no modo SDK o Code Mode só liga pela flag --settings; o mesmo
+            # valor no env do ~/.claude/settings.json ou no env do processo não liga (no TUI liga).
+            # Então o valor do settings.json do usuário é repetido na flag: mesmo resultado do TUI.
+            code_mode = _user_settings_env("CLAUDE_CODE_EXPERIMENTAL_CODE_MODE") == "1" or None
+        if code_mode is not None:
+            kwargs["settings"] = json.dumps({"env": {"CLAUDE_CODE_EXPERIMENTAL_CODE_MODE": "1" if code_mode else "0"}})
         if self._model:
             kwargs["model"] = self._model
         if self._effort:
@@ -396,40 +447,129 @@ class SdkSession:
 
     async def _run_prompt(self, item):
         text, images = (item.get("text") or "", item.get("images") or []) if isinstance(item, dict) else (item, [])
+        # turno que o CLI abriu sozinho (agent acabou) ainda rodando: o prompt entra depois dele
+        while self._busy and not self._closed:
+            await asyncio.sleep(0.2)
         ev = {"t": "user", "text": text[:TEXT_MAX], "ts": time.time()}
         if images:
             ev["images"] = len(images)
         self._emit(ev)
         self._busy = True
         self._interrupted = False
+        self._stop_owed = False
         self._last_activity = time.monotonic()
         self._state("UserPromptSubmit")
         failed = False
         try:
             client = await self._ensure_client()
+            if self._reader is None or self._reader.done() or self._reader_client is not client:
+                if self._reader is not None and not self._reader.done():
+                    self._reader.cancel()
+                self._reader_client = client
+                self._reader = self._loop.create_task(self._read_loop(client))
+            self._turn_failed = False
+            self._turn = self._loop.create_future()
             if images:
                 await client.query(_image_prompt(text, images))
             else:
                 await client.query(text)
-            async for m in client.receive_response():
-                failed = self._handle(m) or failed
+            failed = await self._turn
         except Exception as exc:
             failed = True
+            self._busy = False
             self._emit({"t": "error", "text": repr(exc)[:800]})
             ui_log.log("sdk.turn.failed", src="py", session=self.id, error=repr(exc)[:300])
             await self._release(None)
         finally:
-            self._busy = False
-            self._last_activity = time.monotonic()
-            failed = failed and not getattr(self, "_interrupted", False)
+            self._turn = None
+            await self._finish_turn(failed)
+
+    async def _read_loop(self, client):
+        """Único consumidor das mensagens do processo, do connect ao release. Fecha o turno no
+        ResultMessage (o do prompt resolve self._turn; o que o CLI abriu sozinho fecha aqui)."""
+        try:
+            async for m in client.receive_messages():
+                self._last_activity = time.monotonic()
+                if not self._busy and self._opens_turn(m):
+                    self._busy = True
+                    self._stop_owed = False
+                    self._turn_failed = False
+                    self._interrupted = False
+                    self._state("UserPromptSubmit")
+                    self._emit({"t": "status", "text": "continuando sozinho (agent em background terminou)"})
+                    self._emit_busy()
+                self._turn_failed = self._handle(m) or self._turn_failed
+                if type(m).__name__ == "ResultMessage":
+                    self._end_turn(self._turn_failed)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            ui_log.log("sdk.reader.failed", src="py", session=self.id, error=repr(exc)[:300])
+            self._emit({"t": "error", "text": repr(exc)[:800]})
+            self._turn_failed = True
+        # processo acabou (ou leitura quebrou) no meio de um turno: fecha como falha
+        if self._busy:
+            self._end_turn(True)
+        if self._client is client:
+            self._loop.create_task(self._release(None))
+
+    @staticmethod
+    def _opens_turn(m) -> bool:
+        # só o init: a mensagem final do subagent chega antes dele e não é turno do loop principal
+        return type(m).__name__ == "SystemMessage" and getattr(m, "subtype", "") == "init"
+
+    def _end_turn(self, failed: bool) -> None:
+        self._busy = False
+        if self._turn is not None and not self._turn.done():
+            self._turn.set_result(failed)
+        elif self._turn is None:
+            self._loop.create_task(self._finish_turn(failed))
+
+    async def _finish_turn(self, failed: bool):
+        self._last_activity = time.monotonic()
+        if self._busy:
+            # o CLI já abriu outro turno sozinho entre o result e aqui: o Stop é dele
+            return
+        failed = failed and not getattr(self, "_interrupted", False)
+        if self._bg and not failed:
+            # agent em background ainda rodando: a aba continua "trabalhando"; o CLI abre um
+            # turno sozinho quando ele acaba, e o Stop sai no fim desse turno
+            self._stop_owed = True
+        else:
+            self._stop_owed = False
             self._state("StopFailure" if failed else "Stop", error=failed)
-            if self._client is not None:
-                # depois do Stop: a cor muda na hora e um control request travado não segura a aba
-                await self._context_usage(self._client)
-            if self._reconnect:
-                # effort só entra no connect: solta o processo, o próximo prompt retoma com o novo
-                self._reconnect = False
-                await self._release(None)
+        self._emit_busy()
+        if self._client is not None:
+            # depois do Stop: a cor muda na hora e um control request travado não segura a aba
+            await self._context_usage(self._client)
+        if self._reconnect and not self._bg and not self._busy:
+            # effort só entra no connect: solta o processo, o próximo prompt retoma com o novo
+            self._reconnect = False
+            await self._release(None)
+
+    def _pay_stop(self) -> None:
+        """Stop que ficou devendo porque havia agent: sai quando não há mais nenhum e nenhum
+        turno abriu (agent morto/parado nem sempre gera o turno automático)."""
+        if self._stop_owed and not self._busy and not self._bg:
+            self._stop_owed = False
+            self._state("Stop")
+            self._emit_busy()
+
+    def _set_bg(self, tasks: dict) -> None:
+        if tasks == self._bg:
+            return
+        self._bg = tasks
+        self._emit_busy()
+        if not tasks and self._stop_owed:
+            self._loop.create_task(self._settle_bg())
+
+    async def _settle_bg(self):
+        await asyncio.sleep(BG_SETTLE_S)
+        self._pay_stop()
+
+    def _emit_busy(self) -> None:
+        self._emit({"t": "busy", "busy": self._busy, "bg": len(self._bg),
+                    "tasks": list(self._bg.values())[:5]}, keep=False)
 
     # ---------- config ao vivo (barra da aba) ----------
     def _config(self) -> dict:
@@ -482,13 +622,18 @@ class SdkSession:
         if getter is None:
             return
         try:
-            u = await asyncio.wait_for(getter(), timeout=5)
-        except Exception as exc:
+            # 15 s: com opus e ~20 MCPs o /context passa dos 5 s de antes (o ctx sumia da barra)
+            u = await asyncio.wait_for(getter(), timeout=15)
+        except BaseException as exc:  # inclui cancelamento: o ctx sumido tem que deixar rastro
             ui_log.log("sdk.context.failed", src="py", session=self.id, error=repr(exc)[:200])
+            if isinstance(exc, asyncio.CancelledError):
+                raise
             return
         if isinstance(u, dict) and isinstance(u.get("percentage"), (int, float)):
             self._ctx = {"pct": u["percentage"], "total": u.get("totalTokens"), "max": u.get("maxTokens")}
             self._emit(dict(self._ctx, t="ctx"), keep=False)
+        else:
+            ui_log.log("sdk.context.empty", src="py", session=self.id, got=repr(u)[:200])
 
     def _handle(self, m) -> bool:
         """Traduz uma mensagem do SDK. Devolve True se o turno terminou com erro."""
@@ -512,7 +657,18 @@ class SdkSession:
                     self._permission_mode = data["permissionMode"]
                 self._emit({"t": "init", "model": data.get("model"), "tools": len(data.get("tools") or []),
                             "mode": data.get("permissionMode"), "version": data.get("claude_code_version")}, keep=False)
+            elif getattr(m, "subtype", "") == "background_tasks_changed" and isinstance(data.get("tasks"), list):
+                # a lista inteira de agents vivos do loop principal (a Bash de dentro do subagent não entra)
+                self._set_bg({str(t.get("task_id")): str(t.get("description") or t.get("subagent_type") or "agent")
+                              for t in data["tasks"] if isinstance(t, dict) and t.get("task_id")})
             return False
+        if name in ("TaskNotificationMessage", "TaskUpdatedMessage"):
+            # terminal pode vir só no task_updated (TaskStop → killed); a lista acima é a fonte, isto é cinto
+            data = getattr(m, "data", {}) or {}
+            status = getattr(m, "status", None) or data.get("status") or (data.get("patch") or {}).get("status")
+            tid = str(getattr(m, "task_id", None) or data.get("task_id") or "")
+            if status in TASK_DONE and tid in self._bg:
+                self._set_bg({k: v for k, v in self._bg.items() if k != tid})
         parent = getattr(m, "parent_tool_use_id", None)
         if name == "AssistantMessage":
             for block in getattr(m, "content", []) or []:
@@ -551,13 +707,21 @@ class SdkSession:
             if info is not None:
                 kind = str(getattr(info, "rate_limit_type", "") or "")
                 util = getattr(info, "utilization", None)
-                resets = getattr(info, "resets_at", None)
-                if isinstance(resets, (int, float)):
-                    # usage-limits.js faz Date.parse: ISO, como o mod manda
-                    resets = datetime.fromtimestamp(resets, timezone.utc).isoformat().replace("+00:00", "Z")
-                self._rate[kind] = {"kind": kind, "percentUsed": round(util * 100, 1) if isinstance(util, (int, float)) else None,
-                                    "resetsAt": resets}
-                self.usage = {"context": {}, "rate_limits": list(self._rate.values())[:4], "cost_usd": None, "ts": time.time()}
+                # Medido (CLI 2026-12-16): o "utilization" de cima vem vazio com status allowed; os
+                # números moram em raw.unifiedWindows, com as duas janelas (5h e semana) de uma vez.
+                windows = (getattr(info, "raw", None) or {}).get("unifiedWindows") or {}
+                if not windows and kind:
+                    windows = {kind: {"utilization": util, "resetsAt": getattr(info, "resets_at", None)}}
+                for wkind, w in windows.items():
+                    if not isinstance(w, dict) or not isinstance(w.get("utilization"), (int, float)):
+                        continue
+                    resets = w.get("resetsAt")
+                    if isinstance(resets, (int, float)):
+                        # usage-limits.js faz Date.parse: ISO, como o mod manda
+                        resets = datetime.fromtimestamp(resets, timezone.utc).isoformat().replace("+00:00", "Z")
+                    self._rate[wkind] = {"kind": wkind, "percentUsed": round(w["utilization"] * 100, 1), "resetsAt": resets}
+                if self._rate:
+                    self.usage = {"context": {}, "rate_limits": list(self._rate.values())[:4], "cost_usd": None, "ts": time.time()}
                 self._emit({"t": "rate", "kind": kind, "status": str(getattr(info, "status", "")),
                             "util": util, "resets_at": getattr(info, "resets_at", None)}, keep=False)
             return False

@@ -44,6 +44,17 @@ class FakeClient:
     async def query(self, text):
         self.prompts.append(text)
 
+    async def receive_messages(self):
+        # como o processo real: um fluxo só; cada query solta as mensagens do seu turno
+        import asyncio
+        seen = 0
+        while True:
+            while len(self.prompts) <= seen:
+                await asyncio.sleep(0.01)
+            seen += 1
+            async for m in self.receive_response():
+                yield m
+
     async def receive_response(self):
         yield msg("AssistantMessage", content=[msg("ToolUseBlock", id="t1", name="Bash", input={"command": "mkdir x"})],
                   parent_tool_use_id=None, error=None)
@@ -328,6 +339,125 @@ check((read_state("tabH") or {}).get("status") == "ready", "get_context_usage tr
 s7._handle(msg("SystemMessage", subtype="init", data={"permissionMode": "plan"}))
 check(s7._permission_mode == "plan", "modo vindo do init (CLI trocou sozinho) vira o modo da aba")
 s7.kill()
+
+print("igual ao CLI: nada sobrescreve o settings.json por padrão")
+s8 = SdkSession("tabI", "g", tempfile.gettempdir())
+o8 = s8._options()
+check(o8.permission_mode is None, "sem config o modo fica com o defaultMode do settings.json")
+_orig_env = _sdkmod_env = __import__("terminal.sdk_session", fromlist=["x"])
+_saved = _sdkmod_env._user_settings_env
+_sdkmod_env._user_settings_env = lambda k: "1"
+check(json.loads(s8._options().settings)["env"]["CLAUDE_CODE_EXPERIMENTAL_CODE_MODE"] == "1",
+      "Code Mode ligado no settings.json vai pela flag --settings (só ela liga no SDK, medido)")
+_sdkmod_env._user_settings_env = lambda k: None
+check(not s8._options().settings, "sem Code Mode no settings.json: nenhuma flag")
+_sdkmod_env._user_settings_env = _saved
+check(o8.setting_sources is None, "sem setting_sources: o CLI carrega as mesmas fontes do TUI")
+check(isinstance(o8.system_prompt, dict) and o8.system_prompt.get("preset") == "claude_code"
+      and "append" not in o8.system_prompt, "system prompt do Claude Code (None viraria --system-prompt vazio)")
+s8._handle(msg("SystemMessage", subtype="init", data={"permissionMode": "auto"}))
+check(s8._permission_mode == "auto" and s8._options().permission_mode == "auto", "init preenche o modo e o reconnect mantém")
+s8.kill()
+s9 = SdkSession("tabJ", "g", tempfile.gettempdir(), options={"permission_mode": "plan", "code_mode": False})
+o9 = s9._options()
+check(o9.permission_mode == "plan" and json.loads(o9.settings)["env"]["CLAUDE_CODE_EXPERIMENTAL_CODE_MODE"] == "0",
+      "config.json explícito ainda contraria o settings.json")
+s9.kill()
+
+print("agent em background: aba trabalhando até o turno que o CLI abre sozinho")
+import asyncio as _aio
+import terminal.sdk_session as _sdkmod
+
+
+def _bgc(tasks):
+    return msg("SystemMessage", subtype="background_tasks_changed", data={"tasks": tasks})
+
+
+_RESULT = dict(is_error=False, total_cost_usd=0.0, duration_ms=5, num_turns=1, usage={})
+
+
+class BgClient(FakeClient):
+    """Sequência medida no CLI real (2026-12-16): result logo depois do disparo; quando o agent
+    acaba, background_tasks_changed vazio + init + assistant + result, sem query."""
+    def __init__(self, session, auto_turn=True):
+        super().__init__(session)
+        self.go = False
+        self.auto_turn = auto_turn
+
+    async def receive_messages(self):
+        while not self.prompts:
+            await _aio.sleep(0.01)
+        yield msg("AssistantMessage", content=[msg("ToolUseBlock", id="a1", name="Agent", input={})],
+                  parent_tool_use_id=None, error=None)
+        yield _bgc([{"task_id": "ag1", "description": "rodar testes"}])
+        yield msg("AssistantMessage", content=[msg("TextBlock", text="disparei")], parent_tool_use_id=None, error=None)
+        yield msg("ResultMessage", session_id=self.s.claude_session_id, **_RESULT)
+        while not self.go:
+            await _aio.sleep(0.01)
+        yield msg("TaskNotificationMessage", task_id="ag1", status="completed", data={"task_id": "ag1", "status": "completed"})
+        yield _bgc([])
+        if self.auto_turn:
+            yield msg("SystemMessage", subtype="init", data={})
+            yield msg("AssistantMessage", content=[msg("TextBlock", text="agent terminou")], parent_tool_use_id=None, error=None)
+            yield msg("ResultMessage", session_id=self.s.claude_session_id, **_RESULT)
+        while True:
+            await _aio.sleep(1)
+
+
+s11 = SdkSession("tabBG", "g", tempfile.gettempdir())
+bgc = BgClient(s11)
+
+
+async def _bg_ensure():
+    s11._client = bgc
+    return bgc
+
+
+s11._ensure_client = _bg_ensure
+s11.write(json.dumps({"type": "sdk.prompt", "text": "dispara um agent"}))
+seen = pump(s11, lambda e: e["t"] == "busy" and e.get("bg") == 1 and not e.get("busy"))
+time.sleep(0.2)
+check((read_state("tabBG") or {}).get("status") == "running", "turno fechou com agent vivo: aba continua trabalhando")
+check(any(e["t"] == "busy" and e.get("bg") == 1 for e in seen), "UI recebe a contagem de agents")
+bgc.go = True
+seen = pump(s11, lambda e: e["t"] == "result")
+check(any(e["t"] == "text" and e.get("text") == "agent terminou" for e in seen), "turno aberto pelo CLI aparece na aba")
+time.sleep(0.3)
+check((read_state("tabBG") or {}).get("status") == "ready", "fim do turno automático deixa a aba pronta")
+check(not s11._busy and not s11._bg, "sem turno nem agent pendente")
+s11.kill()
+
+_sdkmod.BG_SETTLE_S = 0.2
+s12 = SdkSession("tabBG2", "g", tempfile.gettempdir())
+bgc2 = BgClient(s12, auto_turn=False)
+
+
+async def _bg_ensure2():
+    s12._client = bgc2
+    return bgc2
+
+
+s12._ensure_client = _bg_ensure2
+s12.write(json.dumps({"type": "sdk.prompt", "text": "dispara"}))
+pump(s12, lambda e: e["t"] == "busy" and e.get("bg") == 1 and not e.get("busy"))
+bgc2.go = True
+time.sleep(0.8)
+check((read_state("tabBG2") or {}).get("status") == "ready", "agent morto sem turno automático: aba fica pronta depois do settle")
+s12.kill()
+
+print("limites 5h/semana: rate_limit_event real (utilization de cima vazio, janelas em unifiedWindows)")
+from types import SimpleNamespace
+s10 = SdkSession("tabK", "g", tempfile.gettempdir())
+raw = {"status": "allowed", "resetsAt": 1797426000, "rateLimitType": "five_hour",
+       "unifiedWindows": {"five_hour": {"utilization": 0.02, "resetsAt": 1797426000, "status": "allowed"},
+                          "seven_day": {"utilization": 0.24, "resetsAt": 1797886800, "status": "allowed"}}}
+s10._handle(msg("RateLimitEvent", rate_limit_info=SimpleNamespace(rate_limit_type="five_hour", utilization=None,
+                                                                   resets_at=1797426000, status="allowed", raw=raw)))
+rl = {r["kind"]: r for r in (s10.usage or {}).get("rate_limits", [])}
+check(rl.get("five_hour", {}).get("percentUsed") == 2.0 and rl.get("seven_day", {}).get("percentUsed") == 24.0,
+      "as duas janelas saem do unifiedWindows")
+check(str(rl.get("seven_day", {}).get("resetsAt", "")).endswith("Z"), "resetsAt em ISO pro usage-limits.js")
+s10.kill()
 
 print(f"\n{PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)

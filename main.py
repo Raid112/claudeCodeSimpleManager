@@ -208,9 +208,9 @@ def main():
     # Initialize PTY manager and WebSocket server
     sdk_options = None
     if SDK_MODE:
-        # config.json -> "sdk": {"permission_mode": "default"|"auto"|..., "code_mode": true, "model": null}
-        sdk_options = {"permission_mode": "default", "code_mode": True}
-        sdk_options.update(_load_config().get("sdk") or {})
+        # config.json -> "sdk": {"permission_mode", "code_mode", "model", "effort"}: tudo opcional e
+        # só pra contrariar o ~/.claude/settings.json; sem nada a aba SDK é o mesmo Claude Code do TUI.
+        sdk_options = dict(_load_config().get("sdk") or {})
     pty_manager = PtyManager(hooks_settings_path=hooks_settings_path, mod_bridge=mod_bridge,
                              mod_dir=mod_dir, hello_timeout_s=hello_timeout_s,
                              sdk_options=sdk_options)

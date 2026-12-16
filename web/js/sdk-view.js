@@ -86,7 +86,7 @@ function sdkMarkdown(text) {
 
 // seletores da barra: modelo e permissão trocam ao vivo (set_model / set_permission_mode);
 // effort só entra no connect, então o processo é solto e o próximo prompt retoma com ele
-const SDK_SELECTS = '<select data-k="model" title="Modelo desta aba (troca na hora)"><option value="">modelo padrão</option><option value="fable">fable</option><option value="opus">opus</option><option value="sonnet">sonnet</option><option value="haiku">haiku</option></select><select data-k="permission_mode" title="Modo de permissão desta aba (troca na hora)"><option value="default">pedir</option><option value="acceptEdits">aceitar edições</option><option value="plan">plano</option><option value="auto">auto</option><option value="bypassPermissions">sem pedir</option></select><select data-k="effort" title="Raciocínio (effort): vale a partir do próximo prompt"><option value="">effort padrão</option><option value="low">low</option><option value="medium">medium</option><option value="high">high</option><option value="xhigh">xhigh</option><option value="max">max</option></select>';
+const SDK_SELECTS = '<select data-k="model" title="Modelo desta aba (troca na hora)"><option value="">modelo padrão</option><option value="fable">fable</option><option value="opus">opus</option><option value="sonnet">sonnet</option><option value="haiku">haiku</option></select><select data-k="permission_mode" title="Modo de permissão desta aba (troca na hora)"><option value="">modo padrão</option><option value="default">pedir</option><option value="acceptEdits">aceitar edições</option><option value="plan">plano</option><option value="auto">auto</option><option value="bypassPermissions">sem pedir</option></select><select data-k="effort" title="Raciocínio (effort): vale a partir do próximo prompt"><option value="">effort padrão</option><option value="low">low</option><option value="medium">medium</option><option value="high">high</option><option value="xhigh">xhigh</option><option value="max">max</option></select>';
 
 class SdkTerminalInstance extends TerminalInstance {
     _connectWs(wsPort) {
@@ -196,9 +196,10 @@ class SdkTerminalInstance extends TerminalInstance {
         return d;
     }
 
-    _setBusy(busy) {
+    _setBusy(busy, bg) {
         const v = this._view();
-        v.busy = busy;
+        if (bg !== undefined) v.bg = bg || 0;
+        v.busy = busy || v.bg > 0;
         this._renderBar();
     }
 
@@ -207,7 +208,8 @@ class SdkTerminalInstance extends TerminalInstance {
         const asking = [...v.perms.values()].some((p) => !p.done);
         const question = [...v.perms.values()].some((p) => !p.done && p.el.classList.contains('sdk-q'));
         v.state.className = 'sdk-state ' + (asking ? 'sdk-asking' : v.busy ? 'sdk-busy' : '');
-        v.state.textContent = question ? '● pergunta pra você' : asking ? '● aguardando aprovação' : v.busy ? '● trabalhando' : 'SDK';
+        const work = v.bg > 0 ? '● trabalhando (' + v.bg + (v.bg > 1 ? ' agents' : ' agent') + ' em background)' : '● trabalhando';
+        v.state.textContent = question ? '● pergunta pra você' : asking ? '● aguardando aprovação' : v.busy ? work : 'SDK';
     }
 
     /** Tools seguidas viram um grupo: "4 ferramentas: Bash ×3 · Read". Fecha sozinho quando
@@ -350,7 +352,7 @@ class SdkTerminalInstance extends TerminalInstance {
             v.live = null;
             v.liveText = '';
             (ev.events || []).forEach((e) => this._sdkEvent(e));
-            this._setBusy(!!ev.busy);
+            this._setBusy(!!ev.busy, ev.bg || 0);
             v.stick = true;
             this._toBottom();
             break;
@@ -449,6 +451,10 @@ class SdkTerminalInstance extends TerminalInstance {
             this._kickStatus();
             break;
         }
+        case 'busy':
+            this._setBusy(!!ev.busy, ev.bg || 0);
+            this._kickStatus();
+            break;
         case 'task':
             if (ev.kind === 'TaskStarted') this._append(this._div('sdk-meta', '▸ ' + sdkEsc(ev.description || ev.task_type || 'tarefa')));
             break;

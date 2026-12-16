@@ -24,6 +24,7 @@ config.json
 
 # Runtime session state
 sessions.json
+sessions.json.*
 
 # Secrets (Jira token, Graph ids). Lives in %LOCALAPPDATA%; ignored here as belt-and-suspenders.
 secrets.json

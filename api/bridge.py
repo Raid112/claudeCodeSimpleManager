@@ -30,6 +30,10 @@ CONFIG_PATH = Path(__file__).parent.parent / "config.json"
 # As duas instâncias (normal e --sdk) usam o mesmo arquivo de abas, uma por vez (main.py
 # _ensure_single_instance): fecha uma, abre a outra, e as abas voltam com --resume.
 SESSIONS_PATH = Path(__file__).parent.parent / "sessions.json"
+# Última lista NÃO vazia de abas. O sessions.json pode virar {"tabs": []} sem ninguém fechar aba
+# (desligar o Windows com o app aberto, 2026-12-16: tudo perdido) ou chegar ilegível; o load cai
+# aqui quando o principal não abre, e é o que se copia por cima à mão no caso vazio.
+SESSIONS_BACKUP_PATH = SESSIONS_PATH.with_name("sessions.json.last-good")
 
 
 def _atomic_dump(path: Path, data: dict) -> None:
@@ -38,6 +42,9 @@ def _atomic_dump(path: Path, data: dict) -> None:
     tmp = path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp")
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2, ensure_ascii=False)
+        # Sem fsync, um desligamento logo depois do replace pode deixar o arquivo novo vazio.
+        f.flush()
+        os.fsync(f.fileno())
     for attempt in range(5):
         try:
             os.replace(tmp, path)
@@ -87,18 +94,31 @@ def _save_config(config: dict):
     _atomic_dump(CONFIG_PATH, config)
 
 
+def _read_sessions_file(path: Path) -> dict | None:
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) and isinstance(data.get("tabs"), list) else None
+
+
 def _load_sessions() -> dict:
-    if SESSIONS_PATH.exists():
-        try:
-            with open(SESSIONS_PATH, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except (json.JSONDecodeError, IOError):
-            return {"tabs": [], "active_tab_index": 0}
-    return {"tabs": [], "active_tab_index": 0}
+    """sessions.json; ilegível ou ausente cai no last-good (um vazio legítimo, o Caio fechou
+    a última aba, continua vazio)."""
+    data = _read_sessions_file(SESSIONS_PATH)
+    if data is None:
+        data = _read_sessions_file(SESSIONS_BACKUP_PATH)
+    return data or {"tabs": [], "active_tab_index": 0}
 
 
 def _save_sessions(sessions: dict):
     _atomic_dump(SESSIONS_PATH, sessions)
+    if sessions.get("tabs"):
+        try:
+            _atomic_dump(SESSIONS_BACKUP_PATH, sessions)
+        except OSError:
+            pass
 
 
 class Bridge:
@@ -880,8 +900,18 @@ class Bridge:
         _save_sessions({"tabs": [], "active_tab_index": 0})
 
     def save_sessions_from_backend(self):
+        """Chamado no closing da janela. Sem sessões no backend não grava nada: o closing pode
+        rodar de novo depois do close_all (desligar o Windows com o app aberto) e gravava
+        {"tabs": []} por cima da lista boa; o frontend já grava a lista a cada 10s.
+        Nome e timer que só o frontend sabe vêm do arquivo atual, pelo session_key."""
+        sessions = list(self.pty_manager.sessions.values())
+        if not sessions:
+            return
+        prev = {t.get("session_key"): t for t in (_read_sessions_file(SESSIONS_PATH) or {}).get("tabs", [])
+                if isinstance(t, dict) and t.get("session_key")}
         tabs = []
-        for i, session in enumerate(self.pty_manager.sessions.values()):
+        for i, session in enumerate(sessions):
+            old = prev.get(session.session_key, {})
             tabs.append(
                 {
                     "group_name": session.group_name,
@@ -891,6 +921,8 @@ class Bridge:
                     "agent_session_id": session.agent_session_id,
                     "session_key": session.session_key,
                     "terminal_type": session.terminal_type,
+                    "custom_name": old.get("custom_name"),
+                    "last_message_time": old.get("last_message_time"),
                 }
             )
         _save_sessions({"tabs": tabs, "active_tab_index": 0})
