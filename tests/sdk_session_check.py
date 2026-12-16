@@ -587,5 +587,47 @@ check(s16._commands == [], "timeout do get_server_info nao trava")
 for x in (s13, s14, s15, s16):
     x.kill()
 
+print("modo bash: !cmd roda no shell sem o modelo, cd persiste, saída vai no próximo prompt")
+
+
+class QuickClient(FakeClient):
+    async def receive_response(self):
+        yield msg("ResultMessage", is_error=False, total_cost_usd=0.0, duration_ms=5, num_turns=1,
+                  usage={}, session_id=self.s.claude_session_id)
+
+
+bang_dir = tempfile.mkdtemp()
+os.makedirs(os.path.join(bang_dir, "sub"))
+s17 = SdkSession("tabBang", "g", bang_dir)
+qc = QuickClient(s17)
+
+
+async def _q_ensure():
+    s17._client = qc
+    return qc
+
+
+s17._ensure_client = _q_ensure
+s17.write(json.dumps({"type": "sdk.prompt", "text": "!cd sub && echo oi-bang"}))
+seen = pump(s17, lambda e: e["t"] == "bang_out", timeout=30)
+out = [e for e in seen if e["t"] == "bang_out"][-1:]
+check(out and out[0]["text"] == "oi-bang" and out[0]["code"] == 0, "saída e código do !cmd")
+check(out and str(out[0].get("cwd") or "").lower().endswith("sub"), "cd muda a pasta do próximo !")
+check(not any(e["t"] in ("user", "busy") for e in seen) and qc.prompts == [], "! não abre turno nem chama o modelo")
+s17.write(json.dumps({"type": "sdk.prompt", "text": "!pwd -W"}))
+seen = pump(s17, lambda e: e["t"] == "bang_out", timeout=30)
+check(any(e["t"] == "bang_out" and e["text"].lower().endswith("/sub") for e in seen), "cd persiste entre comandos")
+s17.write(json.dumps({"type": "sdk.prompt", "text": "e aí?"}))
+seen = pump(s17, lambda e: e["t"] == "result")
+sent = qc.prompts[-1] if qc.prompts else ""
+check("<bash-input>cd sub && echo oi-bang</bash-input>" in sent and "oi-bang</bash-stdout>" in sent and sent.endswith("e aí?"),
+      "próximo prompt leva as saídas antes do texto")
+user = [e for e in seen if e["t"] == "user"]
+check(user and user[0]["text"] == "e aí?", "bolha mostra só o texto digitado")
+s17.write(json.dumps({"type": "sdk.prompt", "text": "de novo"}))
+pump(s17, lambda e: e["t"] == "result")
+check("<bash-input>" not in qc.prompts[-1], "saída do ! vai uma vez só")
+s17.kill()
+
 print(f"\n{PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)

@@ -116,6 +116,51 @@ def _save_cached_commands(cwd: str, lst: list[dict]) -> None:
             pass
 
 
+# --- modo bash do composer ("!cmd", como no TUI) -------------------------------------------
+BANG_TIMEOUT_S = 120
+BANG_OUT_MAX = 8000       # por comando, na tela e no contexto
+BANG_CTX_MAX = 20000      # total guardado pro próximo prompt
+_CWD_MARK = "__CM_CWD__"
+
+
+def _git_bash() -> str | None:
+    """bash do Git for Windows (o mesmo shell do Bash tool). O bash.exe do System32 é o WSL: fora."""
+    for c in (os.environ.get("CLAUDE_CODE_GIT_BASH_PATH"), r"C:\Program Files\Git\bin\bash.exe",
+              r"C:\Program Files (x86)\Git\bin\bash.exe", shutil.which("bash")):
+        if c and os.path.isfile(c) and "system32" not in c.lower():
+            return c
+    return None
+
+
+def _run_bang(cmd: str, cwd: str) -> tuple[str, int, str]:
+    """Roda `cmd` no Git Bash a partir de `cwd`. Devolve (saída, código, cwd depois), com `cd` valendo."""
+    import subprocess
+    bash = _git_bash()
+    if not bash:
+        return "Git Bash não encontrado (CLAUDE_CODE_GIT_BASH_PATH)", 127, cwd
+    script = ('cd "$1" || exit 1\n{ ' + cmd + '\n}\n__rc=$?\nprintf "\\n' + _CWD_MARK
+              + '%s" "$(pwd -W 2>/dev/null || pwd)"\nexit $__rc')
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE_CODE_", "CLAUDECODE"))}
+    try:
+        r = subprocess.run([bash, "-c", script, "_", cwd], capture_output=True, timeout=BANG_TIMEOUT_S,
+                           stdin=subprocess.DEVNULL, env=env, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except subprocess.TimeoutExpired:
+        return "tempo esgotado (%ds)" % BANG_TIMEOUT_S, 124, cwd
+    except OSError as exc:
+        return repr(exc), 126, cwd
+    out = r.stdout.decode("utf-8", "replace")
+    new_cwd = cwd
+    i = out.rfind(_CWD_MARK)
+    if i >= 0:
+        new_cwd = out[i + len(_CWD_MARK):].strip().replace("/", "\\") or cwd
+        out = out[:i].rstrip("\n")
+    err = r.stderr.decode("utf-8", "replace").rstrip()
+    text = (out + ("\n" if out and err else "") + err).rstrip()
+    if len(text) > BANG_OUT_MAX:
+        text = text[:BANG_OUT_MAX] + "\n... (cortado)"
+    return text, r.returncode, new_cwd
+
+
 def _short(value, limit: int = INPUT_MAX) -> str:
     if isinstance(value, str):
         text = value
@@ -242,6 +287,9 @@ class SdkSession:
         self._effort = options.get("effort") if options.get("effort") in EFFORTS else None
         self._reconnect = False
         self._ctx = None
+        self._bang_cwd = path        # cwd do "!cmd" (cd persiste na aba, como no TUI)
+        self._bang_ctx: list[str] = []   # saídas do "!" que entram no próximo prompt
+        self._bang_lock = threading.Lock()
         self._commands = []          # slash commands (autocomplete); vem do connect ou do cache em disco
         self._commands_fresh = False
         self._hidden_cmds = set(TUI_ONLY_COMMANDS)    # terminal_slash_commands do init: só existem no TUI
@@ -335,7 +383,9 @@ class SdkSession:
         elif kind == "sdk.prompt":
             text = str(msg.get("text") or "")
             images = _clean_images(msg.get("images"))
-            if text.strip() or images:
+            if text.lstrip().startswith("!") and not images:
+                threading.Thread(target=self._bang, args=(text.lstrip()[1:].strip(),), daemon=True).start()
+            elif text.strip() or images:
                 self._submit(text, images)
         elif kind == "sdk.permission":
             self._loop.call_soon_threadsafe(self._decide, str(msg.get("rid") or ""), str(msg.get("decision") or "deny"))
@@ -426,6 +476,34 @@ class SdkSession:
                 self._loop.close()
             except Exception:
                 pass
+
+    def _bang(self, cmd: str) -> None:
+        """`!cmd` do composer: roda no shell sem o modelo; a saída entra no contexto do próximo prompt."""
+        if not cmd:
+            return
+        with self._bang_lock:   # em ordem: um `cd` vale pro comando seguinte
+            rid = uuid.uuid4().hex[:8]
+            self._emit({"t": "bang", "id": rid, "cmd": cmd[:TEXT_MAX], "cwd": self._bang_cwd})
+            out, code, new_cwd = _run_bang(cmd, self._bang_cwd)
+            moved = new_cwd != self._bang_cwd
+            self._bang_cwd = new_cwd
+            self._emit({"t": "bang_out", "id": rid, "text": out, "code": code, "cwd": new_cwd if moved else None})
+            block = "<bash-input>" + cmd + "</bash-input>\n<bash-stdout>" + out + "</bash-stdout>"
+            if code:
+                block += "\n(exit " + str(code) + ")"
+            if moved:
+                block += "\n(cwd do shell do usuário agora: " + new_cwd + ")"
+            self._bang_ctx.append(block)
+            while sum(len(b) for b in self._bang_ctx) > BANG_CTX_MAX and len(self._bang_ctx) > 1:
+                self._bang_ctx.pop(0)
+
+    def _take_bang_ctx(self) -> str:
+        with self._bang_lock:
+            ctx, self._bang_ctx = self._bang_ctx, []
+        if not ctx:
+            return ""
+        return ("Comandos que o usuário rodou no shell (modo !) desde a última mensagem:\n"
+                + "\n\n".join(ctx) + "\n\n")
 
     def _submit(self, text: str, images: list | None = None) -> None:
         while self._queue is None:
@@ -584,10 +662,11 @@ class SdkSession:
                 self._reader = self._loop.create_task(self._read_loop(client))
             self._turn_failed = False
             self._turn = self._loop.create_future()
+            sent = self._take_bang_ctx() + text   # saída dos "!" vai junto, a bolha mostra só o texto
             if images:
-                await client.query(_image_prompt(text, images))
+                await client.query(_image_prompt(sent, images))
             else:
-                await client.query(text)
+                await client.query(sent)
             failed = await self._turn
         except Exception as exc:
             failed = True

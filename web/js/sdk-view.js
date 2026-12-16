@@ -58,6 +58,12 @@ const SDK_STYLE = `
 .sdk-q button.allow:hover { border-color:var(--status-ready); color:var(--status-ready); }
 .sdk-q.done { border-color:var(--border-dim); opacity:.6; }
 .sdk-cache { color:var(--text-dim); }
+.sdk-bang { margin:8px 0; border-left:2px solid #ff6ac1; background:var(--bg-tertiary); padding:4px 10px; }
+.sdk-bang .cmd { color:#ff6ac1; white-space:pre-wrap; word-break:break-word; }
+.sdk-bang .cwd { color:var(--text-dim); font-size:11px; margin-left:8px; }
+.sdk-bang pre { margin:4px 0 0; white-space:pre-wrap; word-break:break-word; color:var(--text-secondary); max-height:300px; overflow:auto; }
+.sdk-bang.err pre { color:var(--danger); }
+.sdk-bang .run { color:var(--text-dim); font-size:11px; }
 .sdk-bar select { background:var(--bg-secondary); color:var(--text-secondary); border:1px solid var(--border-dim); font:inherit; padding:0 2px; cursor:pointer; }
 .sdk-bar select[data-k="model"] { margin-left:auto; }
 .sdk-bar select:hover { border-color:var(--text-dim); }
@@ -512,6 +518,7 @@ class SdkTerminalInstance extends TerminalInstance {
             if (typeof UiLog !== 'undefined') UiLog.push('sdk.snapshot', { session: this.sessionId, events: (ev.events || []).length });
             v.log.innerHTML = '';
             v.tools.clear();
+            v.bangs = new Map();
             v.agents.clear();
             v.perms.clear();
             v.group = null;
@@ -533,6 +540,30 @@ class SdkTerminalInstance extends TerminalInstance {
             v.think = 0;
             this._setBusy(true);
             break;
+        case 'bang': {
+            v.stick = true;
+            const d = this._div('sdk-bang', '<span class="cmd">! ' + sdkEsc(ev.cmd) + '</span><div class="run">rodando...</div>');
+            d.title = 'Modo bash (como o ! do Claude Code): roda no Git Bash sem o modelo; a saída vai junto no próximo prompt.'
+                + (ev.cwd ? ' Pasta: ' + ev.cwd : '');
+            v.bangs = v.bangs || new Map();
+            v.bangs.set(ev.id, d);
+            this._closeGroup();
+            this._append(d);
+            break;
+        }
+        case 'bang_out': {
+            const d = v.bangs && v.bangs.get(ev.id);
+            if (!d) break;
+            const run = d.querySelector('.run');
+            if (run) run.remove();
+            if (ev.code) d.classList.add('err');
+            const pre = document.createElement('pre');
+            pre.textContent = (ev.text || '') + (ev.code ? (ev.text ? '\n' : '') + '(exit ' + ev.code + ')' : '');
+            if (pre.textContent) d.appendChild(pre);
+            if (ev.cwd) d.querySelector('.cmd').insertAdjacentHTML('afterend', '<span class="cwd">→ ' + sdkEsc(ev.cwd) + '</span>');
+            if (v.stick) this._toBottom();
+            break;
+        }
         case 'think':
             v.think = Math.max(v.think, Number(ev.tokens) || 0);
             this._renderBar();
