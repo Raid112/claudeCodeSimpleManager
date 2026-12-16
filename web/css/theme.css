@@ -515,10 +515,14 @@ body.col-resizing {
     flex-shrink: 0;
 }
 .tab-bar::-webkit-scrollbar {
-    height: 2px;
+    height: 5px;
 }
 .tab-bar::-webkit-scrollbar-thumb {
     background: var(--border-dim);
+    border-radius: 3px;
+}
+.tab-bar::-webkit-scrollbar-thumb:hover {
+    background: var(--text-dim);
 }
 
 .tab {
@@ -532,11 +536,18 @@ body.col-resizing {
     border-right: 1px solid var(--border-dim);
     transition: background 0.15s;
     white-space: nowrap;
-    flex-shrink: 0;
+    /* Encolhe até o mínimo pra caber; abaixo disso a barra rola (roda do mouse ou barra de rolagem). */
+    flex: 0 1 auto;
+    min-width: 120px;
 }
+.tab > * { flex: none; }
+.tab.stub { min-width: 0; flex-shrink: 0; }
+.tab.active { min-width: 180px; }
 /* Teto de largura: com a gaveta a barra mostra poucas abas, então o rótulo pode ser longo —
    mas uma mensagem gigante não pode empurrar as irmãs pra fora da tela. */
 .tab .tab-label {
+    flex: 0 1 auto;
+    min-width: 0;
     max-width: 340px;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -678,6 +689,8 @@ body.col-resizing {
 }
 .tab:hover .tab-repaint, .tab.active .tab-repaint,
 .tab:hover .tab-restart, .tab.active .tab-restart { opacity: 1; }
+/* Só a ativa mostra ⟳/⏻: nas outras eles comiam a largura do rótulo. */
+.tab:not(.active) .tab-repaint, .tab:not(.active) .tab-restart { display: none; }
 .tab .tab-repaint:hover { color: var(--text); }
 .tab .tab-restart:hover { color: var(--red, #ef4444); }
 .tab .tab-modoff {

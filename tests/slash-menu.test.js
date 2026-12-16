@@ -6,7 +6,8 @@ assert.deepEqual(S.findSlashToken('/br', 3), { start: 0, end: 3, query: 'br' });
 assert.deepEqual(S.findSlashToken('/', 1), { start: 0, end: 1, query: '' });
 assert.deepEqual(S.findSlashToken('abc\n/co', 7), { start: 4, end: 7, query: 'co' });
 assert.deepEqual(S.findSlashToken('/brainstorm', 3), { start: 0, end: 11, query: 'br' });
-assert.equal(S.findSlashToken('abc /co', 7), null);          // not at line start
+assert.deepEqual(S.findSlashToken('abc /co', 7), { start: 4, end: 7, query: 'co' });  // any word start
+assert.equal(S.findSlashToken('http://x', 8), null);
 assert.equal(S.findSlashToken('a/b', 3), null);
 assert.equal(S.findSlashToken('/cmd arg', 8), null);         // cursor past the token
 assert.equal(S.findSlashToken('/cmd arg', 4).query, 'cmd');

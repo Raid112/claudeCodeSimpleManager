@@ -6,8 +6,8 @@
     'use strict';
 
     /**
-     * Slash token under the cursor. Only when `/` starts a line (start of text or after a
-     * newline) and the cursor sits inside the token (no whitespace between `/` and cursor).
+     * Slash token under the cursor. Only when `/` starts a word (start of text or after
+     * whitespace, so `a/b` and URLs don't count) and the cursor sits inside the token (no whitespace between `/` and cursor).
      * Returns {start, end, query} (end = end of the whole token, query = text after `/` up to
      * the cursor) or null.
      */
@@ -18,7 +18,6 @@
         let i = cursor;
         while (i > 0 && !/\s/.test(text[i - 1])) i--;
         if (text[i] !== '/') return null;
-        if (i > 0 && text[i - 1] !== '\n') return null;
         let end = cursor;
         while (end < text.length && !/\s/.test(text[end])) end++;
         return { start: i, end, query: text.slice(i + 1, cursor) };

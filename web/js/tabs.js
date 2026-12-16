@@ -6,6 +6,12 @@ class TabBar {
     constructor(container, app) {
         this.container = container;
         this.app = app;
+        // Roda vertical rola a barra na horizontal quando as abas passam do espaço.
+        if (container.addEventListener) container.addEventListener('wheel', (e) => {
+            if (container.scrollWidth <= container.clientWidth || Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;
+            container.scrollLeft += e.deltaY;
+            e.preventDefault();
+        }, { passive: false });
     }
 
     _esc(s) {
@@ -128,8 +134,17 @@ class TabBar {
         // always rebuilds: callers use it to discard DOM they edited in place (rename input).
         if (opts.onlyIfChanged && html === this._lastHtml) return;
         this._lastHtml = html;
+        const keep = this.container.scrollLeft;
         this.container.innerHTML = html;
+        this.container.scrollLeft = keep;
         this._bindEvents();
+        // Aba ativa sempre visível (troca por atalho/sidebar com a barra rolada).
+        const act = this.app.activeTerminalId;
+        if (act !== this._lastActive) {
+            this._lastActive = act;
+            const el = this.container.querySelector && this.container.querySelector('.tab.active');
+            if (el && el.scrollIntoView) el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+        }
     }
 
     _renderTimer(instance) {
