@@ -9,6 +9,15 @@ import os
 # Ensure imports work from project root
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+# O winrt (do windows_toasts) traz um MSVCP140.dll 14.29 na própria pasta. Se ele carrega
+# primeiro (primeiro toast), o ctranslate2 do ditado usa esse velho e o processo morre com
+# 0xc0000005 no mutex. Carregar o do System32 antes faz os dois usarem o novo (medido).
+try:
+    import ctypes
+    ctypes.WinDLL(os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "msvcp140.dll"))
+except Exception:
+    pass
+
 
 def _read_hook_stdin() -> str:
     """Read the whole hook payload from fd 0.
