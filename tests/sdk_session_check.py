@@ -516,5 +516,65 @@ check(rl.get("five_hour", {}).get("percentUsed") == 2.0 and rl.get("seven_day", 
 check(str(rl.get("seven_day", {}).get("resetsAt", "")).endswith("Z"), "resetsAt em ISO pro usage-limits.js")
 s10.kill()
 
+print("slash commands: get_server_info filtrado, evento, snapshot e cache em disco")
+import asyncio
+from terminal import sdk_session as _ss
+
+INFO = {"commands": [
+    {"name": "compact", "description": "Compacta (user)", "argumentHint": "[instrucoes]", "descriptionEnding": "(user)"},
+    {"name": "doctor", "description": "so TUI", "argumentHint": ""},
+    {"name": "anthropic-skills:pdf", "description": "x" * 400, "argumentHint": ""},
+    {"name": "compact", "description": "dup"},
+    {"description": "sem nome"},
+]}
+
+
+class CmdClient(FakeClient):
+    def __init__(self, session, info=INFO, hang=False):
+        super().__init__(session)
+        self.info, self.hang = info, hang
+
+    async def get_server_info(self):
+        if self.hang:
+            await asyncio.sleep(60)
+        if isinstance(self.info, Exception):
+            raise self.info
+        return self.info
+
+
+cwd1 = tempfile.mkdtemp()
+cwd2 = tempfile.mkdtemp()
+s13 = SdkSession("tabC", "g", cwd1)
+c13 = CmdClient(s13)
+fut = asyncio.run_coroutine_threadsafe(s13._load_commands(c13), s13._loop)
+fut.result(5)
+names = [c["name"] for c in s13._commands]
+check(names == ["compact", "anthropic-skills:pdf"], "terminal_slash_commands e duplicado/sem nome ficam fora")
+check(s13._commands[0] == {"name": "compact", "description": "Compacta", "hint": "[instrucoes]"}, "sufixo (user) cortado, hint mapeado")
+check(len(s13._commands[1]["description"]) <= _ss.DESC_MAX, "descricao limitada")
+evs = pump(s13, lambda e: e["t"] == "commands", timeout=2)
+check(evs and evs[-1]["t"] == "commands" and len(evs[-1]["list"]) == 2, "evento commands emitido")
+s13.write(json.dumps({"type": "sdk.hello"}))
+snap = [e for e in pump(s13, lambda e: e["t"] == "snapshot", timeout=2) if e["t"] == "snapshot"]
+check(snap and len(snap[0]["commands"]) == 2, "snapshot leva a lista")
+check(not any(e["t"] == "commands" for e in s13._history), "commands fora do historico")
+s14 = SdkSession("tabD", "g", cwd1)
+s14.write(json.dumps({"type": "sdk.hello"}))
+snap = [e for e in pump(s14, lambda e: e["t"] == "snapshot", timeout=2) if e["t"] == "snapshot"]
+check(snap and [c["name"] for c in snap[0]["commands"]] == names, "aba restaurada (sem connect) usa o cache do cwd")
+s15 = SdkSession("tabE", "g", cwd2)
+s15.write(json.dumps({"type": "sdk.hello"}))
+snap = [e for e in pump(s15, lambda e: e["t"] == "snapshot", timeout=2) if e["t"] == "snapshot"]
+check(snap and len(snap[0]["commands"]) == 2, "cwd sem cache cai no ultimo de qualquer cwd")
+s16 = SdkSession("tabF", "g", cwd2)
+for bad in (RuntimeError("boom"), {"commands": []}):
+    asyncio.run_coroutine_threadsafe(s16._load_commands(CmdClient(s16, info=bad)), s16._loop).result(5)
+check(s16._commands == [], "falha/lista vazia nao derruba nem apaga")
+_ss.COMMANDS_TIMEOUT_S = 0.2
+asyncio.run_coroutine_threadsafe(s16._load_commands(CmdClient(s16, hang=True)), s16._loop).result(5)
+check(s16._commands == [], "timeout do get_server_info nao trava")
+for x in (s13, s14, s15, s16):
+    x.kill()
+
 print(f"\n{PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)

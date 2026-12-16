@@ -29,7 +29,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 
-from terminal.hook_state import write_event
+from terminal.hook_state import write_event, get_data_dir
 from terminal import ui_log
 
 IDLE_RELEASE_S = 600      # sem turno por 10 min: o processo claude sai, o proximo prompt faz resume
@@ -41,6 +41,79 @@ HISTORY_MAX = 1500        # eventos guardados pra repintar a aba ao reconectar
 SNAPSHOT_MAX = 600
 TEXT_MAX = 20000
 INPUT_MAX = 1200
+
+
+# --- lista de slash commands (autocomplete do composer) -------------------------------------
+COMMANDS_TIMEOUT_S = 10
+DESC_MAX = 160
+TUI_ONLY_COMMANDS = ("doctor", "color", "focus", "reload-plugins")   # medido; o init confirma a lista
+_commands_lock = threading.Lock()
+
+
+def _commands_path():
+    return get_data_dir() / "sdk_commands.json"
+
+
+def _clean_commands(info, hidden=()) -> list[dict]:
+    """get_server_info()['commands'] -> [{name, description, hint}], sem os comandos só do TUI."""
+    raw = info.get("commands") if isinstance(info, dict) else None
+    out, seen = [], set(hidden)
+    for c in raw if isinstance(raw, list) else []:
+        if not isinstance(c, dict):
+            continue
+        name = str(c.get("name") or "").strip().lstrip("/")
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        desc = str(c.get("description") or "").strip()
+        ending = str(c.get("descriptionEnding") or "").strip()
+        if ending and desc.endswith(ending):
+            desc = desc[: -len(ending)].rstrip()
+        if len(desc) > DESC_MAX:
+            desc = desc[: DESC_MAX - 1].rstrip() + "…"
+        out.append({"name": name, "description": desc, "hint": str(c.get("argumentHint") or "").strip()[:80]})
+    return out
+
+
+def _load_cached_commands(cwd: str) -> list[dict]:
+    try:
+        with _commands_lock, open(_commands_path(), encoding="utf-8") as f:
+            data = json.load(f)
+        lst = (data.get("by_cwd") or {}).get(cwd) or data.get("latest") or []
+        return [c for c in lst if isinstance(c, dict) and c.get("name")]
+    except (OSError, ValueError, AttributeError):
+        return []
+
+
+def _save_cached_commands(cwd: str, lst: list[dict]) -> None:
+    p = _commands_path()
+    tmp = p.with_name(f"{p.stem}.{uuid.uuid4().hex}.tmp")
+    try:
+        with _commands_lock:
+            try:
+                with open(p, encoding="utf-8") as f:
+                    data = json.load(f)
+                if not isinstance(data, dict):
+                    data = {}
+            except (OSError, ValueError):
+                data = {}
+            by = data.get("by_cwd") if isinstance(data.get("by_cwd"), dict) else {}
+            by[cwd] = lst
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"by_cwd": by, "latest": lst}, f, ensure_ascii=False)
+            for attempt in range(10):
+                try:
+                    os.replace(tmp, p)
+                    return
+                except PermissionError:
+                    if attempt == 9:
+                        raise
+                    time.sleep(0.05 * (attempt + 1))
+    finally:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
 
 
 def _short(value, limit: int = INPUT_MAX) -> str:
@@ -169,6 +242,9 @@ class SdkSession:
         self._effort = options.get("effort") if options.get("effort") in EFFORTS else None
         self._reconnect = False
         self._ctx = None
+        self._commands = []          # slash commands (autocomplete); vem do connect ou do cache em disco
+        self._commands_fresh = False
+        self._hidden_cmds = set(TUI_ONLY_COMMANDS)    # terminal_slash_commands do init: só existem no TUI
         # Task tools do launcher (terminal/task_tools.py) pelo listener do ModBridgeServer, com
         # token desta aba: o mesmo MCP que o mod declara no .mcp.json, sem carregar o mod.
         self._mcp = None
@@ -242,11 +318,13 @@ class SdkSession:
             return True
         kind = msg.get("type")
         if kind == "sdk.hello":
+            if not self._commands:
+                self._commands = _load_cached_commands(self.path)
             with self._lock:
                 snap = list(self._history[-SNAPSHOT_MAX:])
                 self._out.append(json.dumps({"t": "snapshot", "events": snap, "busy": self._busy or bool(self._bg),
-                                             "bg": len(self._bg), "agents": list(self._agents.values())},
-                                            ensure_ascii=False))
+                                             "bg": len(self._bg), "agents": list(self._agents.values()),
+                                             "commands": self._commands}, ensure_ascii=False))
             self._emit(dict(self._config(), t="config"), keep=False)
             if self._ctx:
                 self._emit(dict(self._ctx, t="ctx"), keep=False)
@@ -449,7 +527,34 @@ class SdkSession:
         await client.connect()
         self._client = client
         self._resume = True
+        self._loop.create_task(self._load_commands(client))
         return client
+
+    async def _load_commands(self, client):
+        getter = getattr(client, "get_server_info", None)
+        if getter is None:
+            return
+        try:
+            info = await asyncio.wait_for(getter(), timeout=COMMANDS_TIMEOUT_S)
+            lst = _clean_commands(info, self._hidden_cmds)
+        except BaseException as exc:
+            ui_log.log("sdk.commands.failed", src="py", session=self.id, error=repr(exc)[:200])
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            return
+        if not lst:
+            ui_log.log("sdk.commands.empty", src="py", session=self.id, got=repr(info)[:200])
+            return
+        self._set_commands(lst)
+        try:
+            _save_cached_commands(self.path, lst)
+        except Exception as exc:
+            ui_log.log("sdk.commands.cache_failed", src="py", session=self.id, error=repr(exc)[:200])
+
+    def _set_commands(self, lst):
+        self._commands = lst
+        self._commands_fresh = True
+        self._emit({"t": "commands", "list": lst}, keep=False)
 
     async def _run_prompt(self, item):
         text, images = (item.get("text") or "", item.get("images") or []) if isinstance(item, dict) else (item, [])
@@ -714,8 +819,14 @@ class SdkSession:
                 # o CLI muda o modo sozinho (sair do plan); sem isso o reconnect volta o modo velho
                 if data.get("permissionMode") in PERMISSION_MODES and not self._reconnect:
                     self._permission_mode = data["permissionMode"]
+                hidden = {str(n).lstrip("/") for n in data.get("terminal_slash_commands") or []}
+                if hidden and hidden != self._hidden_cmds:
+                    self._hidden_cmds = hidden
+                    if self._commands:
+                        self._set_commands([c for c in self._commands if c.get("name") not in hidden])
                 self._emit({"t": "init", "model": data.get("model"), "tools": len(data.get("tools") or []),
-                            "mode": data.get("permissionMode"), "version": data.get("claude_code_version")}, keep=False)
+                            "mode": data.get("permissionMode"), "version": data.get("claude_code_version"),
+                            "ultrathink": data.get("ultrathink_available")}, keep=False)
             elif getattr(m, "subtype", "") == "thinking_tokens":
                 # o texto do thinking vem vazio; só a contagem estimada serve de sinal de vida
                 self._emit({"t": "think", "tokens": data.get("estimated_tokens")}, keep=False)

@@ -504,7 +504,11 @@ class SdkTerminalInstance extends TerminalInstance {
     _sdkEvent(ev) {
         const v = this._view();
         switch (ev.t) {
+        case 'commands':
+            this._commands = Array.isArray(ev.list) ? ev.list : [];
+            break;
         case 'snapshot':
+            if (Array.isArray(ev.commands) && ev.commands.length) this._commands = ev.commands;
             if (typeof UiLog !== 'undefined') UiLog.push('sdk.snapshot', { session: this.sessionId, events: (ev.events || []).length });
             v.log.innerHTML = '';
             v.tools.clear();
@@ -523,7 +527,7 @@ class SdkTerminalInstance extends TerminalInstance {
             this._view().stick = true;
             this._dropLive();
             this._stamp(ev.ts);
-            this._append(this._div('sdk-msg sdk-user', sdkEsc(ev.text)
+            this._append(this._div('sdk-msg sdk-user', this._userHtml(ev.text)
                 + (ev.images ? '<span class="sdk-img">📎 ' + ev.images + (ev.images > 1 ? ' imagens' : ' imagem') + '</span>' : '')));
             v.turnStart = ev.ts ? ev.ts * 1000 : Date.now();
             v.think = 0;
@@ -640,6 +644,7 @@ class SdkTerminalInstance extends TerminalInstance {
             // o card do agent (evento "agent") substitui a linha "▸ descrição" de antes
             break;
         case 'init':
+            if (typeof ev.ultrathink === 'boolean') this._ultrathink = ev.ultrathink;
             v.info.textContent = [ev.model, ev.version].filter(Boolean).join(' · ');
             if (ev.mode) this._setSel('permission_mode', ev.mode);
             break;
@@ -687,6 +692,19 @@ class SdkTerminalInstance extends TerminalInstance {
     }
 
     get acceptsImages() { return true; }
+
+    /** Slash commands pro autocomplete do composer (evento `commands`, snapshot ou cache em disco). */
+    get slashCommands() { return this._commands || []; }
+
+    /** Destaca `ultrathink` sempre, como o TUI. O init manda `ultrathink_available`, mas vem false até com
+     *  opus (medido 2026-12-16), então não serve de gate; fica guardado em `_ultrathink` só pra diagnóstico. */
+    get highlightsUltrathink() { return true; }
+
+    _userHtml(text) {
+        if (!this.highlightsUltrathink || typeof SlashMenu === 'undefined') return sdkEsc(text);
+        return SlashMenu.ultrathinkSegments(text)
+            .map((g) => g.kw ? '<span class="ut-rainbow">' + sdkEsc(g.text) + '</span>' : sdkEsc(g.text)).join('');
+    }
 
     sendComposerText(text, images) {
         if (!text && !(images && images.length)) return false;

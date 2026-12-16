@@ -28,8 +28,121 @@ class Composer {
         this.attachEl.title = 'Esc com o texto vazio remove as imagens';
         this.statusEl.parentNode.insertBefore(this.attachEl, this.statusEl);
 
+        this.wrapEl = document.getElementById('composer-input-wrap');
+        this.backdropEl = document.getElementById('composer-backdrop');
+        this._menu = null;           // {items, sel, token} enquanto o menu de / está aberto
+        this.menuEl = null;
+
         this._bindEvents();
         this._loadHistory();
+    }
+
+    // ---- aba SDK: autocomplete de / e destaque de ultrathink ------------------------------
+    _activeInstance() {
+        const id = this.app.activeTerminalId;
+        const info = id ? this.app.terminals[id] : null;
+        return info ? info.instance : null;
+    }
+
+    _slashCommands() {
+        const inst = this._activeInstance();
+        const l = inst && inst.slashCommands;
+        return Array.isArray(l) && l.length && typeof SlashMenu !== 'undefined' ? l : null;
+    }
+
+    _updateMenu() {
+        const cmds = this._slashCommands();
+        const ta = this.textareaEl;
+        const tok = cmds && !ta.disabled && ta.selectionStart === ta.selectionEnd
+            ? SlashMenu.findSlashToken(ta.value, ta.selectionStart) : null;
+        const items = tok ? SlashMenu.filterCommands(cmds, tok.query, 12) : [];
+        if (!items.length) { this._closeMenu(); return; }
+        const prev = this._menu && this._menu.items[this._menu.sel];
+        let sel = prev ? items.findIndex((c) => c.name === prev.name) : 0;
+        if (sel < 0) sel = 0;
+        this._menu = { items, sel, token: tok };
+        this._renderMenu();
+    }
+
+    _renderMenu() {
+        if (!this.menuEl) {
+            this.menuEl = document.createElement('div');
+            this.menuEl.className = 'slash-menu';
+            // mousedown: não tira o foco do textarea
+            this.menuEl.addEventListener('mousedown', (e) => e.preventDefault());
+            document.body.appendChild(this.menuEl);
+        }
+        const esc = (t) => String(t == null ? '' : t).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+        this.menuEl.innerHTML = this._menu.items.map((c, i) =>
+            '<div class="slash-menu-item' + (i === this._menu.sel ? ' sel' : '') + '" data-i="' + i + '">'
+            + '<span class="slash-menu-name">/' + esc(c.name) + '</span>'
+            + (c.hint ? '<span class="slash-menu-hint">' + esc(c.hint) + '</span>' : '')
+            + (c.description ? '<span class="slash-menu-desc">' + esc(c.description) + '</span>' : '')
+            + '</div>').join('');
+        this.menuEl.querySelectorAll('.slash-menu-item').forEach((el) => {
+            el.addEventListener('click', () => this._completeMenu(Number(el.dataset.i)));
+        });
+        const r = this.textareaEl.getBoundingClientRect();
+        this.menuEl.style.left = r.left + 'px';
+        this.menuEl.style.width = Math.min(r.width, 720) + 'px';
+        this.menuEl.style.bottom = (window.innerHeight - r.top + 2) + 'px';
+        this.menuEl.style.display = 'block';
+        const selEl = this.menuEl.querySelector('.sel');
+        if (selEl && selEl.scrollIntoView) selEl.scrollIntoView({ block: 'nearest' });
+    }
+
+    _closeMenu() {
+        this._menu = null;
+        if (this.menuEl) this.menuEl.style.display = 'none';
+    }
+
+    _completeMenu(i) {
+        const m = this._menu;
+        if (!m || !m.items[i]) return;
+        const ta = this.textareaEl;
+        const r = SlashMenu.applyCompletion(ta.value, m.token, m.items[i].name);
+        ta.value = r.text;
+        ta.setSelectionRange(r.cursor, r.cursor);
+        this._closeMenu();
+        this._syncBackdrop();
+        ta.focus();
+    }
+
+    /** Teclas do menu aberto; true se consumiu. Roda antes de histórico e envio. */
+    _menuKey(e) {
+        const m = this._menu;
+        if (!m) return false;
+        if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+            const n = m.items.length;
+            m.sel = (m.sel + (e.key === 'ArrowDown' ? 1 : n - 1)) % n;
+            this._renderMenu();
+        } else if ((e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.altKey) || e.key === 'Tab') {
+            this._completeMenu(m.sel);
+        } else if (e.key === 'Escape') {
+            this._closeMenu();
+        } else {
+            return false;
+        }
+        e.preventDefault();
+        e.stopPropagation();
+        return true;
+    }
+
+    /** Backdrop do ultrathink: espelha o texto do textarea (só alvo SDK); pinta o fundo da palavra. */
+    _syncBackdrop() {
+        const wrap = this.wrapEl, bd = this.backdropEl, ta = this.textareaEl;
+        if (!wrap || !bd) return;
+        const inst = this._activeInstance();
+        const on = !!(inst && inst.highlightsUltrathink && typeof SlashMenu !== 'undefined' && !ta.disabled);
+        wrap.classList.toggle('hl', on);
+        if (!on) { bd.textContent = ''; return; }
+        const esc = (t) => t.replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+        bd.innerHTML = SlashMenu.ultrathinkSegments(ta.value)
+            .map((g) => g.kw ? '<span class="ut-rainbow">' + esc(g.text) + '</span>' : esc(g.text)).join('') + '\u200b';
+        // a barra de rolagem do textarea come largura: o backdrop reserva a mesma
+        const cs = getComputedStyle(ta);
+        bd.style.paddingRight = (parseFloat(cs.paddingRight) + (ta.offsetWidth - ta.clientWidth)) + 'px';
+        bd.scrollTop = ta.scrollTop;
     }
 
     async _loadHistory() {
@@ -41,6 +154,15 @@ class Composer {
 
     _bindEvents() {
         this.textareaEl.addEventListener('keydown', (e) => this._onKeyDown(e));
+        this.textareaEl.addEventListener('input', () => { this._syncBackdrop(); this._updateMenu(); });
+        this.textareaEl.addEventListener('keyup', (e) => {
+            // cursor andou sem digitar (setas esquerda/direita, Home/End): reavalia o token
+            if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) this._updateMenu();
+        });
+        this.textareaEl.addEventListener('click', () => this._updateMenu());
+        this.textareaEl.addEventListener('blur', () => this._closeMenu());
+        this.textareaEl.addEventListener('scroll', () => { if (this.backdropEl) this.backdropEl.scrollTop = this.textareaEl.scrollTop; });
+        if (typeof ResizeObserver !== 'undefined') new ResizeObserver(() => this._syncBackdrop()).observe(this.textareaEl);
         this.textareaEl.addEventListener('paste', (e) => this._onPaste(e));
         this.textareaEl.addEventListener('dragover', (e) => { if (this._imageTarget()) e.preventDefault(); });
         this.textareaEl.addEventListener('drop', (e) => this._onDrop(e));
@@ -93,7 +215,7 @@ class Composer {
 
     _insertAtCursor(text) {
         const ta = this.textareaEl;
-        if (ta.disabled) { ta.value += (ta.value && !/\s$/.test(ta.value) ? ' ' : '') + text; return; }
+        if (ta.disabled) { ta.value += (ta.value && !/\s$/.test(ta.value) ? ' ' : '') + text; this._syncBackdrop(); return; }
         const s = ta.selectionStart, e = ta.selectionEnd;
         const before = ta.value.slice(0, s), after = ta.value.slice(e);
         const sep = before && !/\s$/.test(before) ? ' ' : '';
@@ -101,6 +223,7 @@ class Composer {
         const pos = (before + sep + text).length;
         ta.focus();
         ta.setSelectionRange(pos, pos);
+        this._syncBackdrop();
     }
 
     /** A aba ativa aceita imagem (aba SDK)? */
@@ -173,6 +296,7 @@ class Composer {
     }
 
     _onKeyDown(e) {
+        if (this._menuKey(e)) return;
         if (e.key === 'Escape' && this.images.length && !this.textareaEl.value) {
             this.images = [];
             this._renderAttach();
@@ -199,6 +323,7 @@ class Composer {
             }
             this.textareaEl.value = this.history[this.historyIdx];
             this._cursorToEnd();
+            this._syncBackdrop();
             return;
         }
 
@@ -213,6 +338,7 @@ class Composer {
                 this.textareaEl.value = this._draft;
             }
             this._cursorToEnd();
+            this._syncBackdrop();
             return;
         }
 
@@ -274,6 +400,8 @@ class Composer {
         }
 
         this.textareaEl.value = '';
+        this._syncBackdrop();
+        this._closeMenu();
         this.historyIdx = null;
         this._draft = '';
         this._flashStatus(`Enviado para ${this.app.getDisplayName(sessionId)}`, false);
@@ -301,6 +429,12 @@ class Composer {
 
     /** Called by App when active terminal changes or status updates. */
     refreshTarget() {
+        this._refreshTarget();
+        this._syncBackdrop();
+        if (this._menu && !this._slashCommands()) this._closeMenu();
+    }
+
+    _refreshTarget() {
         const sessionId = this.app.activeTerminalId;
         if (!sessionId || !this.app.terminals[sessionId]) {
             this.targetEl.textContent = 'Sem terminal ativo';

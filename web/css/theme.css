@@ -862,6 +862,73 @@ body.col-resizing {
     overflow-y: auto;
     box-sizing: border-box;
 }
+/* Wrapper + backdrop: destaque do `ultrathink` atrás do textarea (só aba SDK, classe .hl) */
+.composer-input-wrap {
+    flex: 1 1 auto;
+    min-height: 0;
+    position: relative;
+    display: flex;
+    background: var(--bg-primary);
+}
+.composer-backdrop {
+    display: none;
+    position: absolute;
+    top: 0; left: 0; right: 0; bottom: 0;
+    margin: 0;
+    padding: 10px 12px;
+    border: none;
+    font-family: var(--font-mono);
+    font-size: 13px;
+    line-height: 1.5;
+    white-space: pre-wrap;
+    word-wrap: break-word;
+    overflow-wrap: break-word;
+    overflow: hidden;
+    box-sizing: border-box;
+    color: transparent;
+    pointer-events: none;
+}
+.composer-input-wrap.hl .composer-backdrop { display: block; }
+.composer-input-wrap.hl .composer-textarea { position: relative; z-index: 1; background: transparent; }
+.composer-input-wrap.hl .composer-textarea:disabled { background: transparent; }
+.composer-input-wrap.hl:has(.composer-textarea:disabled) { background: var(--bg-secondary); }
+.composer-backdrop .ut-rainbow, .ut-rainbow {
+    background: linear-gradient(90deg, #ff5f6d, #ffb347, #f7e85b, #5fd68a, #5fb4ff, #b07cff);
+}
+.composer-backdrop .ut-rainbow { opacity: 0.45; }
+.sdk-msg .ut-rainbow {
+    background: linear-gradient(90deg, #ff5f6d, #ffb347, #f7e85b, #5fd68a, #5fb4ff, #b07cff);
+    -webkit-background-clip: text;
+    background-clip: text;
+    -webkit-text-fill-color: transparent;
+    color: transparent;
+    font-weight: 600;
+}
+
+/* Menu de slash commands (position:fixed: o painel do composer tem overflow:hidden) */
+.slash-menu {
+    position: fixed;
+    z-index: 1000;
+    max-height: 264px;
+    overflow-y: auto;
+    background: var(--bg-secondary);
+    border: 1px solid var(--border-dim);
+    box-shadow: 0 -4px 14px rgba(0, 0, 0, 0.35);
+    font-family: var(--font-mono);
+    font-size: 12px;
+}
+.slash-menu-item {
+    padding: 4px 10px;
+    cursor: pointer;
+    display: flex;
+    gap: 8px;
+    align-items: baseline;
+    white-space: nowrap;
+}
+.slash-menu-item.sel, .slash-menu-item:hover { background: var(--bg-tertiary); }
+.slash-menu-name { color: var(--accent); flex: none; }
+.slash-menu-hint { color: var(--text-dim); flex: none; }
+.slash-menu-desc { color: var(--text-secondary); overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .composer-textarea::placeholder {
     color: var(--text-dim);
     opacity: 0.6;
