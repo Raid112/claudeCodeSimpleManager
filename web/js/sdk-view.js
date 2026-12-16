@@ -649,7 +649,8 @@ class SdkTerminalInstance extends TerminalInstance {
             break;
         case 'init':
             if (typeof ev.ultrathink === 'boolean') this._ultrathink = ev.ultrathink;
-            v.info.textContent = [ev.model, ev.version].filter(Boolean).join(' · ');
+            v.info.textContent = ev.model || '';
+            v.info.title = ev.version ? 'Claude Code ' + ev.version : '';
             if (ev.mode) this._setSel('permission_mode', ev.mode);
             break;
         case 'config':
