@@ -62,7 +62,7 @@ def _clean_commands(info, hidden=()) -> list[dict]:
         if not isinstance(c, dict):
             continue
         name = str(c.get("name") or "").strip().lstrip("/")
-        if not name or name in seen:
+        if not name or name in seen or name.startswith("__"):
             continue
         seen.add(name)
         desc = str(c.get("description") or "").strip()
@@ -470,6 +470,10 @@ class SdkSession:
             if self._bg:
                 self._bg = {}
                 self._emit_busy()
+            for ag in self._agents.values():
+                if ag["status"] == "running":
+                    ag["status"] = "stopped"
+                    self._emit(dict(ag, t="agent"), keep=False)
             self._pay_stop()
             try:
                 await client.disconnect()
@@ -680,6 +684,10 @@ class SdkSession:
             return
         a = self._agents.get(tid)
         if a is None:
+            # Bash com run_in_background também manda Task*: só vira card o que nasceu de um Agent
+            if name != "TaskStartedMessage" or not (
+                    str(g("tool_use_id") or "") in self._agent_types or g("task_type") == "local_agent"):
+                return
             a = {"task_id": tid, "tool_use_id": None, "name": "", "type": None, "step": "", "last_tool": None,
                  "tokens": None, "tool_uses": None, "ms": None, "status": "running", "summary": "",
                  "started_ts": time.time()}

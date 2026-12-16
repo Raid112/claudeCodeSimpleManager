@@ -498,8 +498,19 @@ snap = pump(s13, lambda e: e["t"] == "snapshot")[-1]
 check([a["task_id"] for a in snap.get("agents", [])] == ["tk1"] and snap["agents"][0]["status"] == "completed",
       "snapshot leva os agents")
 for i in range(30):
+    s13._agent_update(msg("TaskStartedMessage", task_id="old%d" % i, description="a", task_type="local_agent", data={}), "TaskStartedMessage")
     s13._agent_update(msg("TaskNotificationMessage", task_id="old%d" % i, status="completed", data={}), "TaskNotificationMessage")
-check(len(s13._agents) <= _sdkmod.AGENTS_MAX, "dict de agents tem teto")
+check(len(s13._agents) == _sdkmod.AGENTS_MAX, "dict de agents tem teto (%d)" % len(s13._agents))
+s13._agents.clear()
+for nm, kw in (("TaskStartedMessage", dict(description="npm test", task_type="local_bash", tool_use_id="toolu_B")),
+               ("TaskProgressMessage", dict(description="rodando")),
+               ("TaskNotificationMessage", dict(status="completed"))):
+    s13._agent_update(msg(nm, task_id="bash1", data={}, **kw), nm)
+check("bash1" not in s13._agents, "Bash em background (local_bash) não vira card de agent")
+s13._agent_update(msg("TaskStartedMessage", task_id="live1", description="vivo", task_type="local_agent", data={}), "TaskStartedMessage")
+s13._client = agc
+_aio.run_coroutine_threadsafe(s13._release(None), s13._loop).result(5)
+check(s13._agents["live1"]["status"] == "stopped", "processo solto: agent vivo vira stopped (chip e timer não travam)")
 s13.kill()
 
 print("limites 5h/semana: rate_limit_event real (utilization de cima vazio, janelas em unifiedWindows)")

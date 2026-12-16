@@ -85,8 +85,10 @@ class Composer {
         const r = this.textareaEl.getBoundingClientRect();
         this.menuEl.style.left = r.left + 'px';
         this.menuEl.style.width = Math.min(r.width, 720) + 'px';
-        this.menuEl.style.bottom = (window.innerHeight - r.top + 2) + 'px';
+        // acima do textarea, medido depois de visível (bottom via innerHeight erra quando a janela não bate com o layout)
+        this.menuEl.style.bottom = '';
         this.menuEl.style.display = 'block';
+        this.menuEl.style.top = Math.max(4, r.top - this.menuEl.offsetHeight - 2) + 'px';
         const selEl = this.menuEl.querySelector('.sel');
         if (selEl && selEl.scrollIntoView) selEl.scrollIntoView({ block: 'nearest' });
     }
@@ -116,6 +118,10 @@ class Composer {
             const n = m.items.length;
             m.sel = (m.sel + (e.key === 'ArrowDown' ? 1 : n - 1)) % n;
             this._renderMenu();
+        } else if (e.key === 'Enter' && m.items[m.sel] && m.items[m.sel].name === m.token.query) {
+            // "/compact" já completo: Enter envia, não completa de novo
+            this._closeMenu();
+            return false;
         } else if ((e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.altKey) || e.key === 'Tab') {
             this._completeMenu(m.sel);
         } else if (e.key === 'Escape') {

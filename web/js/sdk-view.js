@@ -569,7 +569,11 @@ class SdkTerminalInstance extends TerminalInstance {
             if (!ev.parent) this._dropLive();
             if (ev.name === 'Agent') {
                 let info = null;
-                try { info = JSON.parse(input); } catch (e) { info = null; }
+                try { info = JSON.parse(input); } catch (e) {
+                    // input cortado em INPUT_MAX (prompt longo): o JSON quebra, os campos curtos do começo não
+                    const pick = (k) => { const mm = input.match(new RegExp('"' + k + '"\\s*:\\s*"((?:[^"\\\\]|\\\\.)*)"')); return mm ? mm[1] : null; };
+                    info = { description: pick('description'), subagent_type: pick('subagent_type') };
+                }
                 this._makeAgentCard(d, info);
             }
             const body = this._agentBody(ev.parent);
