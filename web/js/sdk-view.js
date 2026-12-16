@@ -61,6 +61,16 @@ const SDK_STYLE = `
 .sdk-bar select { background:var(--bg-secondary); color:var(--text-secondary); border:1px solid var(--border-dim); font:inherit; padding:0 2px; cursor:pointer; }
 .sdk-bar select[data-k="model"] { margin-left:auto; }
 .sdk-bar select:hover { border-color:var(--text-dim); }
+.sdk-agent .sdk-aline { color:var(--text-primary); }
+.sdk-agent .sdk-astep { display:block; margin-left:16px; color:var(--text-dim); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.sdk-agent .sdk-asum { color:var(--text-secondary); }
+.sdk-agent .sdk-abody { margin-top:4px; border-left:1px solid var(--border-dim); padding-left:6px; }
+.sdk-agent .sdk-abody .sdk-sub { margin-left:0; }
+.sdk-agentchip { position:relative; color:var(--status-active); cursor:pointer; border:1px solid var(--border-dim); padding:0 6px; }
+.sdk-agentchip:hover { border-color:var(--status-active); }
+.sdk-agentlist { position:absolute; top:100%; left:0; z-index:20; min-width:260px; max-width:420px; background:var(--bg-secondary); border:1px solid var(--border-dim); padding:4px 0; }
+.sdk-agentlist div { padding:2px 10px; color:var(--text-secondary); cursor:pointer; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.sdk-agentlist div:hover { background:var(--bg-hover); color:var(--text-primary); }
 .sdk-ctx { color:var(--text-dim); }
 .sdk-ctx.low { color:var(--status-tooluse); }
 .sdk-ctx.gone { color:var(--danger); }
@@ -70,6 +80,40 @@ const SDK_STYLE = `
 
 function sdkEsc(s) {
     return String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+}
+
+/** 41300 -> "41k", 1234 -> "1.2k", 900 -> "900". */
+function sdkFmtTok(n) {
+    n = Number(n);
+    if (!isFinite(n) || n < 0) return '0';
+    if (n < 1000) return String(Math.round(n));
+    return (n < 10000 ? (n / 1000).toFixed(1) : String(Math.round(n / 1000))) + 'k';
+}
+
+/** 75 -> "1m15s", 12 -> "12s". */
+function sdkFmtDur(sec) {
+    sec = Math.max(0, Math.floor(Number(sec) || 0));
+    return sec < 60 ? sec + 's' : Math.floor(sec / 60) + 'm' + String(sec % 60).padStart(2, '0') + 's';
+}
+
+/** Linha de resumo do card de agent: "nome · tipo · 12s · 3 tools · 41k tok". `nowS` em segundos. */
+function sdkAgentLine(a, nowS) {
+    const bits = [a.name || 'agent'];
+    if (a.type) bits.push(a.type);
+    const running = !a.status || a.status === 'running';
+    const secs = running ? (a.started_ts ? nowS - a.started_ts : (a.ms || 0) / 1000) : (a.ms != null ? a.ms / 1000 : 0);
+    bits.push(sdkFmtDur(secs));
+    if (a.tool_uses != null) bits.push(a.tool_uses + (a.tool_uses === 1 ? ' tool' : ' tools'));
+    if (a.tokens != null) bits.push(sdkFmtTok(a.tokens) + ' tok');
+    return bits.join(' · ');
+}
+
+/** Texto do estado na barra durante o turno: "● trabalhando 23s · pensando ~1.2k tok". */
+function sdkWorkText(elapsedS, thinkTokens) {
+    let t = '● trabalhando';
+    if (elapsedS != null) t += ' ' + sdkFmtDur(elapsedS);
+    if (thinkTokens > 0) t += ' · pensando ~' + sdkFmtTok(thinkTokens) + ' tok';
+    return t;
 }
 
 /** Markdown mínimo: blocos de código, código inline, negrito. Tudo escapado antes. */
@@ -118,12 +162,14 @@ class SdkTerminalInstance extends TerminalInstance {
         if (this._scrollBtn) this._scrollBtn.style.display = 'none';
         const root = document.createElement('div');
         root.className = 'sdk-view';
-        root.innerHTML = '<div class="sdk-bar"><span class="sdk-state">SDK</span><span class="sdk-info"></span><span class="sdk-ctx" title="Contexto usado"></span><span class="sdk-cache"></span>' + SDK_SELECTS + '<button type="button" class="sdk-stop" title="Interromper o turno">■ parar</button></div><div class="sdk-log"></div>';
+        root.innerHTML = '<div class="sdk-bar"><span class="sdk-state">SDK</span><span class="sdk-agentchip" hidden title="Agents vivos"><span class="sdk-agentn"></span></span><span class="sdk-info"></span><span class="sdk-ctx" title="Contexto usado"></span><span class="sdk-cache"></span>' + SDK_SELECTS + '<button type="button" class="sdk-stop" title="Interromper o turno">■ parar</button></div><div class="sdk-log"></div>';
         this.container.appendChild(root);
         const sdk = {
             root,
             log: root.querySelector('.sdk-log'),
             state: root.querySelector('.sdk-state'),
+            chip: root.querySelector('.sdk-agentchip'),
+            chipN: root.querySelector('.sdk-agentn'),
             info: root.querySelector('.sdk-info'),
             cache: root.querySelector('.sdk-cache'),
             ctx: root.querySelector('.sdk-ctx'),
@@ -139,7 +185,13 @@ class SdkTerminalInstance extends TerminalInstance {
             tools: new Map(),
             perms: new Map(),
             busy: false,
+            agents: new Map(),   // task_id -> {a, card}
+            turnStart: null,     // ms; zera no result
+            think: 0,
+            tick: 0,
         };
+        sdk.chip.addEventListener('click', (e) => { e.stopPropagation(); this._toggleAgentList(); });
+        root.addEventListener('click', (e) => { if (!e.target.closest('.sdk-agentchip')) this._closeAgentList(); });
         root.querySelector('.sdk-stop').addEventListener('click', () => this._send({ type: 'sdk.interrupt' }));
         for (const s of Object.values(sdk.sel)) {
             s.addEventListener('change', () => {
@@ -200,7 +252,28 @@ class SdkTerminalInstance extends TerminalInstance {
         const v = this._view();
         if (bg !== undefined) v.bg = bg || 0;
         v.busy = busy || v.bg > 0;
+        if (busy) { if (!v.turnStart) v.turnStart = Date.now(); } else { v.turnStart = null; v.think = 0; }
         this._renderBar();
+        this._ensureTick();
+    }
+
+    _runningAgents() {
+        return [...this._view().agents.values()].filter((r) => r.a.status === 'running');
+    }
+
+    /** Um timer de 1s só enquanto há turno ou agent rodando. */
+    _ensureTick() {
+        const v = this._view();
+        const need = v.busy || this._runningAgents().length > 0;
+        if (need && !v.tick) v.tick = setInterval(() => this._tick(), 1000);
+        else if (!need && v.tick) { clearInterval(v.tick); v.tick = 0; }
+    }
+
+    _tick() {
+        if (this._disposed) { clearInterval(this._view().tick); return; }
+        this._renderBar();
+        this._runningAgents().forEach((r) => this._renderAgent(r));
+        this._ensureTick();
     }
 
     _renderBar() {
@@ -208,8 +281,96 @@ class SdkTerminalInstance extends TerminalInstance {
         const asking = [...v.perms.values()].some((p) => !p.done);
         const question = [...v.perms.values()].some((p) => !p.done && p.el.classList.contains('sdk-q'));
         v.state.className = 'sdk-state ' + (asking ? 'sdk-asking' : v.busy ? 'sdk-busy' : '');
-        const work = v.bg > 0 ? '● trabalhando (' + v.bg + (v.bg > 1 ? ' agents' : ' agent') + ' em background)' : '● trabalhando';
+        const work = sdkWorkText(v.turnStart ? (Date.now() - v.turnStart) / 1000 : null, v.think);
+        const live = this._runningAgents();
+        const n = Math.max(live.length, v.bg || 0);
+        v.chip.hidden = n === 0;
+        if (n) v.chipN.textContent = n + (n > 1 ? ' agents' : ' agent');
+        else this._closeAgentList();
         v.state.textContent = question ? '● pergunta pra você' : asking ? '● aguardando aprovação' : v.busy ? work : 'SDK';
+    }
+
+    _closeAgentList() {
+        const l = this._view().chip.querySelector('.sdk-agentlist');
+        if (l) l.remove();
+    }
+
+    _toggleAgentList() {
+        const v = this._view();
+        if (v.chip.querySelector('.sdk-agentlist')) { this._closeAgentList(); return; }
+        const list = this._div('sdk-agentlist', '');
+        const live = this._runningAgents();
+        if (!live.length) list.appendChild(this._div('', 'agent em background (sem detalhes)'));
+        live.forEach((r) => {
+            const row = this._div('', sdkEsc(r.a.name || 'agent') + (r.a.step ? ' · ' + sdkEsc(r.a.step) : ''));
+            row.addEventListener('click', (e) => {
+                e.stopPropagation();
+                this._closeAgentList();
+                if (r.card) { r.card.open = true; v.stick = false; r.card.scrollIntoView({ block: 'center' }); }
+            });
+            list.appendChild(row);
+        });
+        v.chip.appendChild(list);
+    }
+
+    /** Card do Agent vira card de agent: linha de resumo + passo atual + corpo com o que o subagent fez. */
+    _makeAgentCard(d, info) {
+        d.classList.add('sdk-agent');
+        d.dataset.name = 'Agent';
+        const sum = d.querySelector('summary');
+        sum.innerHTML = '<span class="sdk-aline"></span><span class="sdk-astep"></span>';
+        const body = document.createElement('div');
+        body.className = 'sdk-abody';
+        d.appendChild(body);
+        d._abody = body;
+        d._ainfo = info || {};
+        sum.querySelector('.sdk-aline').textContent = [d._ainfo.description || 'agent', d._ainfo.subagent_type].filter(Boolean).join(' · ');
+    }
+
+    _renderAgent(r) {
+        const a = r.a, c = r.card;
+        if (!c) return;
+        c.querySelector('.sdk-aline').textContent = sdkAgentLine(a, Date.now() / 1000);
+        const running = a.status === 'running';
+        const step = c.querySelector('.sdk-astep');
+        if (running) step.textContent = a.step ? a.step : '';
+        else step.innerHTML = '<span class="sdk-asum">' + sdkEsc(a.summary ? a.summary.slice(0, 200) : a.status) + '</span>';
+        if (!running) {
+            c.classList.remove('ok', 'err');
+            c.classList.add(a.status === 'completed' ? 'ok' : 'err');
+        }
+    }
+
+    _agentEvent(a) {
+        const v = this._view();
+        if (!a || !a.task_id) return;
+        let r = v.agents.get(a.task_id);
+        if (!r) { r = { a, card: null }; v.agents.set(a.task_id, r); }
+        r.a = a;
+        if (!r.card) {
+            let card = a.tool_use_id ? v.tools.get(a.tool_use_id) : null;
+            if (!card || !card._abody) {
+                // background agent sem o card da tool (snapshot cortado): card avulso
+                card = document.createElement('details');
+                card.className = 'sdk-tool';
+                card.innerHTML = '<summary></summary>';
+                this._makeAgentCard(card, { description: a.name, subagent_type: a.type });
+                if (a.tool_use_id) v.tools.set(a.tool_use_id, card);
+                this._closeGroup();
+                this._append(card);
+            }
+            r.card = card;
+            card._atask = a.task_id;
+        }
+        this._renderAgent(r);
+        this._renderBar();
+        this._ensureTick();
+    }
+
+    /** Onde entra o que o subagent fez: dentro do card do Agent pai, se ele existe. */
+    _agentBody(parentId) {
+        const c = parentId ? this._view().tools.get(parentId) : null;
+        return c && c._abody ? c._abody : null;
     }
 
     /** Tools seguidas viram um grupo: "4 ferramentas: Bash ×3 · Read". Fecha sozinho quando
@@ -347,11 +508,13 @@ class SdkTerminalInstance extends TerminalInstance {
             if (typeof UiLog !== 'undefined') UiLog.push('sdk.snapshot', { session: this.sessionId, events: (ev.events || []).length });
             v.log.innerHTML = '';
             v.tools.clear();
+            v.agents.clear();
             v.perms.clear();
             v.group = null;
             v.live = null;
             v.liveText = '';
             (ev.events || []).forEach((e) => this._sdkEvent(e));
+            (ev.agents || []).forEach((a) => this._agentEvent(a));
             this._setBusy(!!ev.busy, ev.bg || 0);
             v.stick = true;
             this._toBottom();
@@ -362,7 +525,16 @@ class SdkTerminalInstance extends TerminalInstance {
             this._stamp(ev.ts);
             this._append(this._div('sdk-msg sdk-user', sdkEsc(ev.text)
                 + (ev.images ? '<span class="sdk-img">📎 ' + ev.images + (ev.images > 1 ? ' imagens' : ' imagem') + '</span>' : '')));
+            v.turnStart = ev.ts ? ev.ts * 1000 : Date.now();
+            v.think = 0;
             this._setBusy(true);
+            break;
+        case 'think':
+            v.think = Math.max(v.think, Number(ev.tokens) || 0);
+            this._renderBar();
+            break;
+        case 'agent':
+            this._agentEvent(ev);
             break;
         case 'delta':
             if (!v.live) {
@@ -375,7 +547,8 @@ class SdkTerminalInstance extends TerminalInstance {
         case 'text': {
             if (!ev.parent) this._dropLive();
             const d = this._div('sdk-msg sdk-text' + (ev.parent ? ' sdk-sub' : ''), sdkMarkdown(ev.text));
-            this._append(d);
+            const body = this._agentBody(ev.parent);
+            if (body) body.appendChild(d); else this._append(d);
             break;
         }
         case 'tool': {
@@ -390,7 +563,13 @@ class SdkTerminalInstance extends TerminalInstance {
             if (diff) d.open = true;
             v.tools.set(ev.id, d);
             if (!ev.parent) this._dropLive();
-            this._toolInGroup(d);
+            if (ev.name === 'Agent') {
+                let info = null;
+                try { info = JSON.parse(input); } catch (e) { info = null; }
+                this._makeAgentCard(d, info);
+            }
+            const body = this._agentBody(ev.parent);
+            if (body) body.appendChild(d); else this._toolInGroup(d);
             break;
         }
         case 'tool_result': {
@@ -401,6 +580,7 @@ class SdkTerminalInstance extends TerminalInstance {
             pre.textContent = ev.text || '';
             d.appendChild(pre);
             if (d._group) this._renderGroup(d._group);
+            if (d._abody) d.appendChild(pre);   // resultado depois do corpo do agent
             break;
         }
         case 'perm': {
@@ -440,6 +620,7 @@ class SdkTerminalInstance extends TerminalInstance {
         }
         case 'result': {
             this._dropLive();
+            v.think = 0;
             this._stamp(ev.ts);
             const bits = [];
             if (ev.ms != null) bits.push((ev.ms / 1000).toFixed(1) + 's');
@@ -456,7 +637,7 @@ class SdkTerminalInstance extends TerminalInstance {
             this._kickStatus();
             break;
         case 'task':
-            if (ev.kind === 'TaskStarted') this._append(this._div('sdk-meta', '▸ ' + sdkEsc(ev.description || ev.task_type || 'tarefa')));
+            // o card do agent (evento "agent") substitui a linha "▸ descrição" de antes
             break;
         case 'init':
             v.info.textContent = [ev.model, ev.version].filter(Boolean).join(' · ');
@@ -522,6 +703,7 @@ class SdkTerminalInstance extends TerminalInstance {
 
     dispose() {
         clearInterval(this._cacheTimer);
+        if (this._sdk) clearInterval(this._sdk.tick);
         clearTimeout(this._kickT);
         super.dispose();
     }

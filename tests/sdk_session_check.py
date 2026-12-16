@@ -445,6 +445,63 @@ time.sleep(0.8)
 check((read_state("tabBG2") or {}).get("status") == "ready", "agent morto sem turno automático: aba fica pronta depois do settle")
 s12.kill()
 
+print("agents: eventos agent (Started/Progress/Notification), snapshot e think")
+
+
+class AgentClient(FakeClient):
+    """Chamada de Agent em primeiro plano, sequência medida (CLI 2.1.348, 2026-12-16)."""
+    async def receive_messages(self):
+        while not self.prompts:
+            await _aio.sleep(0.01)
+        yield msg("AssistantMessage", content=[msg("ToolUseBlock", id="toolu_X", name="Agent",
+                  input={"description": "Contar linhas", "subagent_type": "general-purpose", "prompt": "wc"})],
+                  parent_tool_use_id=None, error=None)
+        yield msg("SystemMessage", subtype="thinking_tokens", data={"estimated_tokens": 1234, "estimated_tokens_delta": 200})
+        yield msg("TaskStartedMessage", task_id="tk1", tool_use_id="toolu_X", description="Contar linhas do main.py",
+                  task_type="local_agent", data={})
+        yield msg("TaskProgressMessage", task_id="tk1", tool_use_id="toolu_X", description="Running wc -l",
+                  last_tool_name="Bash", usage={"total_tokens": 4100, "tool_uses": 1, "duration_ms": 3000}, data={})
+        yield msg("TaskUpdatedMessage", task_id="tk1", data={"patch": {"status": "completed"}})
+        yield msg("TaskNotificationMessage", task_id="tk1", tool_use_id="toolu_X", status="completed", summary="285",
+                  usage={"total_tokens": 4300, "tool_uses": 2, "duration_ms": 5000}, data={})
+        yield msg("ResultMessage", session_id=self.s.claude_session_id, **_RESULT)
+        while True:
+            await _aio.sleep(1)
+
+
+s13 = SdkSession("tabAG", "g", tempfile.gettempdir())
+agc = AgentClient(s13)
+
+
+async def _ag_ensure():
+    s13._client = agc
+    return agc
+
+
+s13._ensure_client = _ag_ensure
+s13.write(json.dumps({"type": "sdk.prompt", "text": "conta"}))
+seen = pump(s13, lambda e: e["t"] == "result")
+ags = [e for e in seen if e["t"] == "agent"]
+check(len(ags) == 4, "eventos agent: Started, Progress, Updated, Notification (%d)" % len(ags))
+st = ags[0] if ags else {}
+check(st.get("name") == "Contar linhas do main.py" and st.get("tool_use_id") == "toolu_X" and st.get("type") == "general-purpose",
+      "Started: nome, tool_use_id e subagent_type (da tool)")
+pg = next((e for e in ags if e.get("step")), {})
+check(pg.get("step") == "Running wc -l" and pg.get("last_tool") == "Bash" and pg.get("tokens") == 4100
+      and pg.get("tool_uses") == 1 and pg.get("ms") == 3000 and pg.get("status") == "running", "Progress: passo, tool, uso")
+fin = ags[-1] if ags else {}
+check(fin.get("status") == "completed" and fin.get("summary") == "285" and fin.get("tokens") == 4300, "Notification: status, summary, uso final")
+check(any(e["t"] == "think" and e.get("tokens") == 1234 for e in seen), "thinking_tokens vira evento think")
+check(not any(e["t"] in ("agent", "think") for e in s13._history), "agent/think não entram no histórico do snapshot")
+s13.write(json.dumps({"type": "sdk.hello"}))
+snap = pump(s13, lambda e: e["t"] == "snapshot")[-1]
+check([a["task_id"] for a in snap.get("agents", [])] == ["tk1"] and snap["agents"][0]["status"] == "completed",
+      "snapshot leva os agents")
+for i in range(30):
+    s13._agent_update(msg("TaskNotificationMessage", task_id="old%d" % i, status="completed", data={}), "TaskNotificationMessage")
+check(len(s13._agents) <= _sdkmod.AGENTS_MAX, "dict de agents tem teto")
+s13.kill()
+
 print("limites 5h/semana: rate_limit_event real (utilization de cima vazio, janelas em unifiedWindows)")
 from types import SimpleNamespace
 s10 = SdkSession("tabK", "g", tempfile.gettempdir())

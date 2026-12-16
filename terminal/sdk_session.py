@@ -35,6 +35,8 @@ from terminal import ui_log
 IDLE_RELEASE_S = 600      # sem turno por 10 min: o processo claude sai, o proximo prompt faz resume
 BG_SETTLE_S = 8           # último agent acabou e o CLI não abriu turno: a aba fica pronta depois disso
 TASK_DONE = {"completed", "failed", "stopped", "killed"}
+AGENT_MSGS = ("TaskStartedMessage", "TaskProgressMessage", "TaskUpdatedMessage", "TaskNotificationMessage")
+AGENTS_MAX = 20           # agents lembrados pro snapshot (os terminados mais antigos saem primeiro)
 HISTORY_MAX = 1500        # eventos guardados pra repintar a aba ao reconectar
 SNAPSHOT_MAX = 600
 TEXT_MAX = 20000
@@ -191,6 +193,9 @@ class SdkSession:
         self._turn = None
         self._turn_failed = False
         self._bg: dict[str, str] = {}
+        # visão dos agents (Task* do CLI), por task_id; a UI pinta o card a partir disto
+        self._agents: dict[str, dict] = {}
+        self._agent_types: dict[str, str] = {}   # tool_use_id do Agent -> subagent_type
         self._stop_owed = False
         self._pending: dict[str, tuple] = {}
         self._last_activity = time.monotonic()
@@ -240,7 +245,8 @@ class SdkSession:
             with self._lock:
                 snap = list(self._history[-SNAPSHOT_MAX:])
                 self._out.append(json.dumps({"t": "snapshot", "events": snap, "busy": self._busy or bool(self._bg),
-                                             "bg": len(self._bg)}, ensure_ascii=False))
+                                             "bg": len(self._bg), "agents": list(self._agents.values())},
+                                            ensure_ascii=False))
             self._emit(dict(self._config(), t="config"), keep=False)
             if self._ctx:
                 self._emit(dict(self._ctx, t="ctx"), keep=False)
@@ -555,6 +561,59 @@ class SdkSession:
             self._state("Stop")
             self._emit_busy()
 
+    def _agent_update(self, m, name: str) -> None:
+        """Started/Progress/Updated/Notification -> {"t":"agent"} (live-only; o snapshot leva self._agents)."""
+        data = getattr(m, "data", None)
+        data = data if isinstance(data, dict) else {}
+
+        def g(k):
+            v = getattr(m, k, None)
+            return v if v is not None else data.get(k)
+
+        tid = str(g("task_id") or "")
+        if not tid:
+            return
+        a = self._agents.get(tid)
+        if a is None:
+            a = {"task_id": tid, "tool_use_id": None, "name": "", "type": None, "step": "", "last_tool": None,
+                 "tokens": None, "tool_uses": None, "ms": None, "status": "running", "summary": "",
+                 "started_ts": time.time()}
+            self._agents[tid] = a
+        if g("tool_use_id"):
+            a["tool_use_id"] = str(g("tool_use_id"))
+            a["type"] = self._agent_types.get(a["tool_use_id"]) or a["type"]
+        desc = str(g("description") or "")
+        if name == "TaskStartedMessage":
+            a["name"] = desc[:200] or a["name"]
+            if g("task_type") and not a["type"]:
+                a["type"] = str(g("task_type"))
+        elif name == "TaskProgressMessage":
+            a["step"] = desc[:200]
+            if g("last_tool_name"):
+                a["last_tool"] = str(g("last_tool_name"))
+        usage = g("usage")
+        if isinstance(usage, dict):
+            a["tokens"] = usage.get("total_tokens", a["tokens"])
+            a["tool_uses"] = usage.get("tool_uses", a["tool_uses"])
+            a["ms"] = usage.get("duration_ms", a["ms"])
+        status = g("status") or (data.get("patch") or {}).get("status")
+        if name == "TaskNotificationMessage":
+            if g("summary"):
+                a["summary"] = str(g("summary"))[:500]
+            a["status"] = str(status or "completed")
+        elif name == "TaskUpdatedMessage":
+            if status in TASK_DONE:
+                a["status"] = str(status)
+            else:
+                return   # patch sem estado terminal: nada que a UI mostre
+        # tira os mais antigos já terminados quando passa do teto
+        if len(self._agents) > AGENTS_MAX:
+            for k in [k for k, v in self._agents.items() if v["status"] != "running"]:
+                if len(self._agents) <= AGENTS_MAX:
+                    break
+                del self._agents[k]
+        self._emit(dict(a, t="agent"), keep=False)
+
     def _set_bg(self, tasks: dict) -> None:
         if tasks == self._bg:
             return
@@ -657,6 +716,9 @@ class SdkSession:
                     self._permission_mode = data["permissionMode"]
                 self._emit({"t": "init", "model": data.get("model"), "tools": len(data.get("tools") or []),
                             "mode": data.get("permissionMode"), "version": data.get("claude_code_version")}, keep=False)
+            elif getattr(m, "subtype", "") == "thinking_tokens":
+                # o texto do thinking vem vazio; só a contagem estimada serve de sinal de vida
+                self._emit({"t": "think", "tokens": data.get("estimated_tokens")}, keep=False)
             elif getattr(m, "subtype", "") == "background_tasks_changed" and isinstance(data.get("tasks"), list):
                 # a lista inteira de agents vivos do loop principal (a Bash de dentro do subagent não entra)
                 self._set_bg({str(t.get("task_id")): str(t.get("description") or t.get("subagent_type") or "agent")
@@ -669,6 +731,8 @@ class SdkSession:
             tid = str(getattr(m, "task_id", None) or data.get("task_id") or "")
             if status in TASK_DONE and tid in self._bg:
                 self._set_bg({k: v for k, v in self._bg.items() if k != tid})
+        if name in AGENT_MSGS:
+            self._agent_update(m, name)
         parent = getattr(m, "parent_tool_use_id", None)
         if name == "AssistantMessage":
             for block in getattr(m, "content", []) or []:
@@ -677,6 +741,8 @@ class SdkSession:
                     self._emit({"t": "text", "text": block.text[:TEXT_MAX], "parent": parent})
                 elif bname == "ToolUseBlock":
                     ev = {"t": "tool", "id": block.id, "name": block.name, "input": _short(block.input), "parent": parent}
+                    if block.name == "Agent" and isinstance(block.input, dict) and block.input.get("subagent_type"):
+                        self._agent_types[block.id] = str(block.input["subagent_type"])[:80]
                     diff = _diff_of(block.name, block.input)
                     if diff:
                         ev["diff"] = diff
