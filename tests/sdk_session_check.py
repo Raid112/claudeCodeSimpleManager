@@ -629,5 +629,112 @@ pump(s17, lambda e: e["t"] == "result")
 check("<bash-input>" not in qc.prompts[-1], "saída do ! vai uma vez só")
 s17.kill()
 
+print("mensagem no meio do turno (steer / now / later)")
+
+
+class SteerClient(FakeClient):
+    """Turno 1 fica parado numa tool até `go`. split=False: a injetada entra no mesmo turno (um
+    result, como o steer medido). split=True: result, e o CLI abre outro turno pra ela (now)."""
+    def __init__(self, session, split=False):
+        super().__init__(session)
+        self.go = False
+        self.split = split
+        self.sent = []   # mensagens stream-json (dict) mandadas
+
+    async def query(self, prompt):
+        if isinstance(prompt, str):
+            self.prompts.append(prompt)
+            return
+        async for m in prompt:
+            self.sent.append(m)
+            self.prompts.append(m)
+
+    async def receive_messages(self):
+        n = 0
+        while True:
+            while len(self.prompts) <= n:
+                await _aio.sleep(0.01)
+            n = len(self.prompts)
+            yield msg("AssistantMessage", content=[msg("ToolUseBlock", id="s1", name="Bash", input={"command": "sleep"})],
+                      parent_tool_use_id=None, error=None)
+            while not self.go:
+                await _aio.sleep(0.01)
+            self.go = False
+            if self.split:
+                yield msg("ResultMessage", session_id=self.s.claude_session_id, **_RESULT)
+                await _aio.sleep(0.3)
+                yield msg("SystemMessage", subtype="init", data={})
+            yield msg("AssistantMessage", content=[msg("TextBlock", text="fim")], parent_tool_use_id=None, error=None)
+            yield msg("ResultMessage", session_id=self.s.claude_session_id, **_RESULT)
+            n = len(self.prompts)
+
+
+def _steer_session(tab, split=False, mode=None):
+    ss = SdkSession(tab, "g", tempfile.gettempdir())
+    cl = SteerClient(ss, split)
+
+    async def _ens():
+        ss._client = cl
+        return cl
+    ss._ensure_client = _ens
+    if mode:
+        ss.write(json.dumps({"type": "sdk.config", "steer": mode}))
+        pump(ss, lambda e: e["t"] == "config")
+    ss.write(json.dumps({"type": "sdk.prompt", "text": "roda o sleep"}))
+    pump(ss, lambda e: e["t"] == "tool")
+    return ss, cl
+
+
+s18, sc = _steer_session("tabSteer")
+check(s18._config().get("steer") == "steer", "padrão é steer")
+s18.write(json.dumps({"type": "sdk.prompt", "text": "também BANANA"}))
+seen = pump(s18, lambda e: e["t"] == "user")
+check(any(e["t"] == "user" and e.get("steer") == "steer" for e in seen), "bolha marcada como no meio do turno")
+time.sleep(0.2)
+check(len(sc.sent) == 1 and "priority" not in sc.sent[0]
+      and sc.sent[0]["message"]["content"][-1]["text"] == "também BANANA", "steer vai na hora, sem priority")
+s18.write("\x1b[200~prompt do hermes\x1b[201~\r")
+time.sleep(0.3)
+check(len(sc.prompts) == 2, "prompt cru (Hermes) com turno rodando espera na fila")
+sc.go = True
+pump(s18, lambda e: e["t"] == "result")
+time.sleep(0.5)
+check((read_state("tabSteer") or {}).get("status") == "running", "Stop espera o settle (injetada pode abrir turno)")
+seen = pump(s18, lambda e: e["t"] == "user" and "hermes" in e.get("text", ""), timeout=6)
+check(any(e["t"] == "user" and e["text"] == "prompt do hermes" for e in seen), "fila do Hermes roda depois do turno")
+sc.go = True
+pump(s18, lambda e: e["t"] == "result")
+s18.kill()
+
+s19, nc = _steer_session("tabNow", split=True, mode="now")
+s19.write(json.dumps({"type": "sdk.prompt", "text": "para e faz X"}))
+pump(s19, lambda e: e["t"] == "user")
+time.sleep(0.2)
+check(nc.sent and nc.sent[0].get("priority") == "now", "now vai com priority now")
+nc.go = True
+seen = pump(s19, lambda e: e["t"] == "result")
+time.sleep(0.15)
+check((read_state("tabNow") or {}).get("status") == "running", "entre os dois turnos a aba não pisca Stop")
+seen += pump(s19, lambda e: e["t"] == "result")
+check(sum(1 for e in seen if e["t"] == "result") == 2, "turno novo da injetada aparece")
+check(not any(e["t"] == "status" and "sozinho" in e.get("text", "") for e in seen), "sem aviso de agent em background")
+time.sleep(0.4)
+check((read_state("tabNow") or {}).get("status") == "ready", "Stop no fim do turno da injetada")
+s19.kill()
+
+s20, lc = _steer_session("tabLater", mode="later")
+s20.write(json.dumps({"type": "sdk.prompt", "text": "depois"}))
+time.sleep(0.3)
+check(lc.sent == [] and len(lc.prompts) == 1, "later espera o turno acabar")
+lc.go = True
+seen = pump(s20, lambda e: e["t"] == "user" and e.get("text") == "depois")
+check(any(e["t"] == "user" and e["text"] == "depois" and not e.get("steer") for e in seen), "later vira o próximo turno")
+lc.go = True
+pump(s20, lambda e: e["t"] == "result")
+s20.write(json.dumps({"type": "sdk.config", "steer": "xpto"}))
+seen = pump(s20, lambda e: e["t"] == "config")
+check(seen and seen[-1].get("steer") == "later", "modo inválido é ignorado")
+s20.kill()
+
 print(f"\n{PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)

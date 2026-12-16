@@ -120,6 +120,9 @@ def _save_cached_commands(cwd: str, lst: list[dict]) -> None:
 BANG_TIMEOUT_S = 120
 BANG_OUT_MAX = 8000       # por comando, na tela e no contexto
 BANG_CTX_MAX = 20000      # total guardado pro próximo prompt
+STEER_MODES = {"steer": "steer (entra no turno)", "now": "now (corta no próximo fim de tool)",
+               "later": "later (fila)"}
+INJECT_SETTLE_S = 3.0     # espera o turno que a mensagem injetada pode abrir antes de dar Stop
 _CWD_MARK = "__CM_CWD__"
 
 
@@ -251,6 +254,24 @@ def _diff_of(name, inp) -> list | None:
     return None
 
 
+async def _one(msg: dict):
+    yield msg
+
+
+def _user_msg(text: str, images: list, priority: str | None = None) -> dict:
+    """Mensagem de usuário stream-json. priority (medido 2026-12-16, CLI 2.1.348, mandada com o
+    turno rodando): sem ela entra no turno atual no próximo fim de tool (steer); "now" fecha o
+    turno nesse ponto e abre outro com ela; "later" espera o turno acabar."""
+    content = [{"type": "image", "source": {"type": "base64", "media_type": im["media_type"], "data": im["data"]}}
+               for im in images]
+    if text.strip() or not content:
+        content.append({"type": "text", "text": text})
+    msg = {"type": "user", "message": {"role": "user", "content": content}, "parent_tool_use_id": None}
+    if priority:
+        msg["priority"] = priority
+    return msg
+
+
 async def _image_prompt(text: str, images: list):
     """Mensagem de usuário com blocos de imagem (stream-json), pro client.query."""
     content = [{"type": "image", "source": {"type": "base64", "media_type": im["media_type"], "data": im["data"]}}
@@ -290,6 +311,10 @@ class SdkSession:
         self._bang_cwd = path        # cwd do "!cmd" (cd persiste na aba, como no TUI)
         self._bang_ctx: list[str] = []   # saídas do "!" que entram no próximo prompt
         self._bang_lock = threading.Lock()
+        # prompt do composer com o turno rodando: steer (entra no turno), now (corta no próximo
+        # fim de tool), later (fila, como era). Prompt cru (Hermes) segue sempre na fila.
+        self._steer = options.get("steer") if options.get("steer") in STEER_MODES else "steer"
+        self._injected = 0           # mensagens injetadas que podem abrir um turno depois do result
         self._commands = []          # slash commands (autocomplete); vem do connect ou do cache em disco
         self._commands_fresh = False
         self._hidden_cmds = set(TUI_ONLY_COMMANDS)    # terminal_slash_commands do init: só existem no TUI
@@ -386,7 +411,10 @@ class SdkSession:
             if text.lstrip().startswith("!") and not images:
                 threading.Thread(target=self._bang, args=(text.lstrip()[1:].strip(),), daemon=True).start()
             elif text.strip() or images:
-                self._submit(text, images)
+                if self._steer != "later" and self._busy and self._client is not None:
+                    asyncio.run_coroutine_threadsafe(self._inject(text, images), self._loop)
+                else:
+                    self._submit(text, images)
         elif kind == "sdk.permission":
             self._loop.call_soon_threadsafe(self._decide, str(msg.get("rid") or ""), str(msg.get("decision") or "deny"))
         elif kind == "sdk.answer":
@@ -678,6 +706,28 @@ class SdkSession:
             self._turn = None
             await self._finish_turn(failed)
 
+    async def _inject(self, text: str, images: list):
+        """Prompt mandado com o turno rodando, sem esperar (steer/now). Se o turno acabou nesse
+        meio tempo vira prompt normal."""
+        client = self._client
+        if not self._busy or client is None:
+            self._submit(text, images or None)
+            return
+        mode = self._steer
+        ev = {"t": "user", "text": text[:TEXT_MAX], "ts": time.time(), "steer": mode}
+        if images:
+            ev["images"] = len(images)
+        self._emit(ev)
+        self._last_activity = time.monotonic()
+        self._injected += 1
+        try:
+            await client.query(_one(_user_msg(self._take_bang_ctx() + text, images,
+                                              "now" if mode == "now" else None)))
+        except Exception as exc:
+            self._injected = max(0, self._injected - 1)
+            self._emit({"t": "error", "text": "mensagem no meio do turno falhou: " + repr(exc)[:600]})
+            ui_log.log("sdk.inject.failed", src="py", session=self.id, error=repr(exc)[:300])
+
     async def _read_loop(self, client):
         """Único consumidor das mensagens do processo, do connect ao release. Fecha o turno no
         ResultMessage (o do prompt resolve self._turn; o que o CLI abriu sozinho fecha aqui)."""
@@ -690,7 +740,12 @@ class SdkSession:
                     self._turn_failed = False
                     self._interrupted = False
                     self._state("UserPromptSubmit")
-                    self._emit({"t": "status", "text": "continuando sozinho (agent em background terminou)"})
+                    if self._injected:
+                        # a mensagem mandada no meio do turno chegou depois do último fim de
+                        # tool (ou era "now"): o CLI abre um turno pra ela
+                        self._injected = 0
+                    else:
+                        self._emit({"t": "status", "text": "continuando sozinho (agent em background terminou)"})
                     self._emit_busy()
                 self._turn_failed = self._handle(m) or self._turn_failed
                 if type(m).__name__ == "ResultMessage":
@@ -725,6 +780,15 @@ class SdkSession:
             # o CLI já abriu outro turno sozinho entre o result e aqui: o Stop é dele
             return
         failed = failed and not getattr(self, "_interrupted", False)
+        if self._injected and not failed:
+            # mensagem injetada pode virar um turno logo depois deste result: sem esperar, a aba
+            # piscaria Stop (e o Hermes receberia) entre os dois turnos
+            deadline = time.monotonic() + INJECT_SETTLE_S
+            while time.monotonic() < deadline and not self._busy and not self._closed:
+                await asyncio.sleep(0.1)
+            self._injected = 0
+            if self._busy:
+                return
         if self._bg and not failed:
             # agent em background ainda rodando: a aba continua "trabalhando"; o CLI abre um
             # turno sozinho quando ele acaba, e o Stop sai no fim desse turno
@@ -824,7 +888,7 @@ class SdkSession:
 
     # ---------- config ao vivo (barra da aba) ----------
     def _config(self) -> dict:
-        return {"model": self._model, "mode": self._permission_mode, "effort": self._effort}
+        return {"model": self._model, "mode": self._permission_mode, "effort": self._effort, "steer": self._steer}
 
     async def _configure(self, msg: dict):
         notes = []
@@ -858,6 +922,10 @@ class SdkSession:
                 notes.append("effort " + (effort or "padrão"))
                 if client is not None:
                     self._reconnect = True
+        if msg.get("steer") in STEER_MODES and msg.get("steer") != self._steer:
+            # não mexe no processo: só decide o caminho do próximo prompt com o turno rodando
+            self._steer = msg["steer"]
+            self._emit({"t": "status", "text": "agora: mensagem durante o turno = " + STEER_MODES[self._steer]})
         if notes and client is None and self._busy:
             # processo subindo agora com os valores velhos: reconecta no fim do turno
             self._reconnect = True

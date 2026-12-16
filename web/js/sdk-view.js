@@ -16,6 +16,7 @@ const SDK_STYLE = `
 .sdk-log { flex:1; overflow-y:auto; padding:10px 14px 30px; }
 .sdk-msg { margin:8px 0; white-space:pre-wrap; word-break:break-word; line-height:1.45; }
 .sdk-user { border-left:2px solid var(--text-secondary); padding:4px 10px; color:var(--text-secondary); background:var(--bg-tertiary); }
+.sdk-steer { display:block; font-size:11px; opacity:.7; margin-top:2px; }
 .sdk-text code { background:var(--bg-hover); padding:0 3px; }
 .sdk-text pre { background:var(--bg-tertiary); border:1px solid var(--border-dim); padding:6px 8px; overflow-x:auto; white-space:pre; }
 .sdk-tool { margin:4px 0; border:1px solid var(--border-dim); padding:3px 8px; font-size:12px; }
@@ -136,7 +137,7 @@ function sdkMarkdown(text) {
 
 // seletores da barra: modelo e permissão trocam ao vivo (set_model / set_permission_mode);
 // effort só entra no connect, então o processo é solto e o próximo prompt retoma com ele
-const SDK_SELECTS = '<select data-k="model" title="Modelo desta aba (troca na hora)"><option value="">modelo padrão</option><option value="fable">fable</option><option value="opus">opus</option><option value="sonnet">sonnet</option><option value="haiku">haiku</option></select><select data-k="permission_mode" title="Modo de permissão desta aba (troca na hora)"><option value="">modo padrão</option><option value="default">pedir</option><option value="acceptEdits">aceitar edições</option><option value="plan">plano</option><option value="auto">auto</option><option value="bypassPermissions">sem pedir</option></select><select data-k="effort" title="Raciocínio (effort): vale a partir do próximo prompt"><option value="">effort padrão</option><option value="low">low</option><option value="medium">medium</option><option value="high">high</option><option value="xhigh">xhigh</option><option value="max">max</option></select>';
+const SDK_SELECTS = '<select data-k="model" title="Modelo desta aba (troca na hora)"><option value="">modelo padrão</option><option value="fable">fable</option><option value="opus">opus</option><option value="sonnet">sonnet</option><option value="haiku">haiku</option></select><select data-k="permission_mode" title="Modo de permissão desta aba (troca na hora)"><option value="">modo padrão</option><option value="default">pedir</option><option value="acceptEdits">aceitar edições</option><option value="plan">plano</option><option value="auto">auto</option><option value="bypassPermissions">sem pedir</option></select><select data-k="effort" title="Raciocínio (effort): vale a partir do próximo prompt"><option value="">effort padrão</option><option value="low">low</option><option value="medium">medium</option><option value="high">high</option><option value="xhigh">xhigh</option><option value="max">max</option></select><select data-k="steer" title="Mensagem mandada com o turno rodando (o Hermes sempre espera na fila)"><option value="steer">steer: entra no turno</option><option value="now">now: corta o turno</option><option value="later">later: fila</option></select>';
 
 class SdkTerminalInstance extends TerminalInstance {
     _connectWs(wsPort) {
@@ -183,6 +184,7 @@ class SdkTerminalInstance extends TerminalInstance {
                 model: root.querySelector('select[data-k="model"]'),
                 permission_mode: root.querySelector('select[data-k="permission_mode"]'),
                 effort: root.querySelector('select[data-k="effort"]'),
+                steer: root.querySelector('select[data-k="steer"]'),
             },
             live: null,          // bolha do texto chegando (deltas)
             liveText: '',
@@ -535,9 +537,12 @@ class SdkTerminalInstance extends TerminalInstance {
             this._dropLive();
             this._stamp(ev.ts);
             this._append(this._div('sdk-msg sdk-user', this._userHtml(ev.text)
-                + (ev.images ? '<span class="sdk-img">📎 ' + ev.images + (ev.images > 1 ? ' imagens' : ' imagem') + '</span>' : '')));
-            v.turnStart = ev.ts ? ev.ts * 1000 : Date.now();
-            v.think = 0;
+                + (ev.images ? '<span class="sdk-img">📎 ' + ev.images + (ev.images > 1 ? ' imagens' : ' imagem') + '</span>' : '')
+                + (ev.steer ? '<span class="sdk-steer">' + (ev.steer === 'now' ? '↳ corta o turno no próximo fim de tool' : '↳ no meio do turno') + '</span>' : '')));
+            if (!ev.steer) {   // injetada no meio do turno: o relógio do turno segue
+                v.turnStart = ev.ts ? ev.ts * 1000 : Date.now();
+                v.think = 0;
+            }
             this._setBusy(true);
             break;
         case 'bang': {
@@ -688,6 +693,7 @@ class SdkTerminalInstance extends TerminalInstance {
             this._setSel('model', ev.model);
             this._setSel('permission_mode', ev.mode);
             this._setSel('effort', ev.effort);
+            this._setSel('steer', ev.steer || 'steer');
             break;
         case 'ctx': {
             const pct = Math.round(ev.pct);
