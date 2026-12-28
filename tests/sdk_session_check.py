@@ -12,6 +12,7 @@ import uuid
 os.environ["LOCALAPPDATA"] = tempfile.mkdtemp()
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
+import claude_agent_sdk  # noqa: E402,F401  (2 s to import: not inside the first turn's deadline)
 from terminal.sdk_session import SdkSession  # noqa: E402
 from terminal.hook_state import read_state  # noqa: E402
 
@@ -735,6 +736,48 @@ s20.write(json.dumps({"type": "sdk.config", "steer": "xpto"}))
 seen = pump(s20, lambda e: e["t"] == "config")
 check(seen and seen[-1].get("steer") == "later", "modo inválido é ignorado")
 s20.kill()
+
+print("processo adiantado e solto sem prompt: o próximo não tenta retomar conversa que não existe")
+asked = []
+
+
+class WarmClient(FakeClient):
+    def __init__(self, options):
+        super().__init__(s21)
+        asked.append((options.session_id, options.resume))
+
+    async def connect(self):
+        pass
+
+
+real_client, claude_agent_sdk.ClaudeSDKClient = claude_agent_sdk.ClaudeSDKClient, WarmClient
+s21 = SdkSession("tabWarm", "g", tempfile.gettempdir())
+sid = s21.claude_session_id
+
+
+def soon21(cond):
+    end = time.time() + 5
+    while not cond() and time.time() < end:
+        time.sleep(0.01)
+
+
+def release21():
+    import asyncio
+    asyncio.run_coroutine_threadsafe(s21._release(None), s21._loop).result(5)
+
+
+s21.write(json.dumps({"type": "sdk.warm"}))
+soon21(lambda: s21._client is not None)
+release21()
+s21.write(json.dumps({"type": "sdk.prompt", "text": "oi"}))
+pump(s21, lambda e: e["t"] == "result",
+     on=lambda e: e["t"] == "perm" and s21.write(json.dumps({"type": "sdk.permission", "rid": e["rid"], "decision": "deny"})))
+release21()
+s21.write(json.dumps({"type": "sdk.warm"}))
+soon21(lambda: len(asked) == 3)
+check(asked == [(sid, None), (sid, None), (None, sid)], f"só retoma depois do primeiro prompt {asked}")
+s21.kill()
+claude_agent_sdk.ClaudeSDKClient = real_client
 
 print(f"\n{PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)

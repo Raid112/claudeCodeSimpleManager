@@ -2,6 +2,7 @@
 WebSocket server bridging xterm.js <-> pywinpty PTY sessions.
 """
 
+import _overlapped
 import asyncio
 import json
 import secrets
@@ -10,20 +11,87 @@ import time
 from urllib.parse import urlsplit
 import websockets
 
+from terminal import agent_decisions, recent_closed, work_items
 from terminal.input_debug import log_input_boundary, log_output_summary
 from terminal.pty_manager import PtyManager
+from terminal.push import PUSH_ID, TOPICS, PushHub
 
 
-# An idle tab used to wake this loop every 10 ms forever. The delay now grows while reads keep
-# coming back empty and resets on the first byte: streaming output keeps the 10 ms pace, and the
-# cap bounds how late the first echo can be after the tab sat idle.
+# Tabs whose session can say "there is output" (PtySession, SdkSession) are never polled: the
+# websocket task sleeps until told (_pty_to_ws). The delays below are for a session that
+# cannot, where an idle tab backs off instead of waking this loop every 10 ms.
 IDLE_POLL_MIN = 0.01
 IDLE_POLL_MAX = 0.05
+
+
+class Pace:
+    """How often a tab's output goes to the page: as it comes (0), or at most every `every`
+    seconds, which the page asks for when the tab is off screen or the window is not the one in
+    use ("view" message). The first output after a quiet spell always goes at once; what piles
+    up after it travels as one message."""
+
+    def __init__(self, session):
+        self._session = session
+        self._own = hasattr(session, "set_pace")    # a PTY slows its reader down instead
+        self._least = getattr(session, "FRAME_S", 0.0)
+        self._every = 0.0
+        self._hurry = asyncio.Event()
+
+    def set(self, every) -> None:
+        every = min(10.0, max(0.0, every)) if isinstance(every, (int, float)) else 0.0
+        if self._own:
+            self._session.set_pace(every)
+        elif every < self._every:
+            self._hurry.set()
+        self._every = every
+
+    async def rest(self, now: float) -> None:
+        wait = self._least if self._own or not self._every else self._every - now % self._every
+        if wait <= 0:
+            return
+        self._hurry.clear()
+        try:
+            await asyncio.wait_for(self._hurry.wait(), wait)
+        except asyncio.TimeoutError:
+            pass
+
+
+class OutputLoop(asyncio.ProactorEventLoop):
+    """The proactor loop with a cheap wakeup from other threads. Every PTY output crosses
+    from its reader thread to this loop, and the stock call_soon_threadsafe does that by
+    writing to a loopback socket the loop reads back (two trips through the TCP stack,
+    ~0.5 ms of CPU on a busy machine). Posting an empty completion to the loop's own port is
+    one kernel call; the proactor skips completions it did not start."""
+
+    def _write_to_self(self):
+        try:
+            # 1: not an OVERLAPPED the proactor knows, so it only wakes up (NULL is an error)
+            _overlapped.PostQueuedCompletionStatus(self._proactor._iocp, 0, 0, 1)
+        except Exception:   # private API: fall back to what asyncio does
+            super()._write_to_self()
 
 
 def idle_poll_delay(empty_reads: int) -> float:
     """Seconds to sleep after `empty_reads` consecutive empty PTY reads."""
     return min(IDLE_POLL_MAX, IDLE_POLL_MIN * 2 ** min(empty_reads, 8))
+
+
+# How often tabs are checked for what nothing announces: a process that died with its pipe
+# still held by a grandchild, a mod whose hello never came.
+SWEEP_S = 10.0
+# Every this many sweeps, all topics are compared with what the page has: the net under a
+# file change Windows did not report.
+RECHECK_SWEEPS = 6
+# What the page may read over the push socket: answers it already gets through the bridge,
+# none of which carries an operator capability. Writes stay on the bridge.
+PUSH_READS = frozenset({"get_terminals", "list_work_items", "list_closed_tabs",
+                        "get_groups", "get_terminal_type"})
+# Window of the "[pty->ws.sum]" trail (terminal/input_debug.py).
+OUTPUT_SUMMARY_S = 2.0
+# A change is rarely one write (temp file, rename, the tab's own notify): wait this long and
+# send the result once.
+PUSH_SETTLE_S = 0.005
+_CONTROL_PREFIXES = ('{"type":"resize"', '{"type": "resize"', '{"type":"view"', '{"type": "view"')
 
 
 class WsCapabilityStore:
@@ -115,6 +183,14 @@ class WebSocketServer:
         self._server = None
         self.handshake_timeout = float(handshake_timeout)
         self.capabilities = WsCapabilityStore(capability_ttl, allowed_origins)
+        self.hub = PushHub()
+        # read(name) -> JSON-ready answer, for PUSH_READS; main.py points it at the bridge.
+        self.reader = None
+        # append(records): the frontend's diagnostics (terminal/ui_log.py), same.
+        self.log_sink = None
+        self._sums: dict[str, list] = {}   # tab -> [first, chunks, chars] of the open window
+        self.watched = lambda: True   # False: nobody announces writes on disk, look every sweep
+        self.booster = None   # terminal/priority.Booster: told which tab is on screen
 
     def issue_capability(self, session_id: str) -> str:
         return self.capabilities.issue(session_id)
@@ -135,15 +211,14 @@ class WebSocketServer:
         return self._actual_port or self.port
 
     def start(self):
-        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread = threading.Thread(target=self._run, name="ws-server", daemon=True)
         self._thread.start()
         # Wait for server to be ready
         while self._actual_port is None:
-            import time
-            time.sleep(0.05)
+            time.sleep(0.002)
 
     def _run(self):
-        self._loop = asyncio.new_event_loop()
+        self._loop = OutputLoop()
         asyncio.set_event_loop(self._loop)
         try:
             self._loop.run_until_complete(self._serve())
@@ -157,10 +232,50 @@ class WebSocketServer:
             self.port,
             # imagem colada numa aba SDK vem em base64 num frame só (o padrão é 1 MiB)
             max_size=16 * 1024 * 1024,
+            # Loopback: deflate burns CPU on both ends to save bytes nobody pays for, and a
+            # ping finds nothing a closed socket does not (on a starved machine it closes good
+            # connections). The wider window keeps a burst of output from waiting per frame.
+            compression=None,
+            ping_interval=None,
+            write_limit=1024 * 1024,
         )
         # Get the actual port (useful when port=0)
         self._actual_port = self._server.sockets[0].getsockname()[1]
-        await self._server.wait_closed()
+        sweep = asyncio.create_task(self._sweep())
+        try:
+            await self._server.wait_closed()
+        finally:
+            sweep.cancel()
+
+    async def _sweep(self):
+        """The slow check behind the events (SWEEP_S): wakes the reader of a tab that died
+        quietly and pushes a mod that turned from pending to missing."""
+        last, publisher, sweeps = None, None, 0
+        while True:
+            await asyncio.sleep(SWEEP_S)
+            now = []
+            for s in list(getattr(self.pty_manager, "sessions", {}).values()):
+                alive, mod = s.is_alive, getattr(s, "mod", None)
+                now.append((s.id, alive, mod.state() if mod is not None else None))
+                if not alive and hasattr(s, "_signal"):
+                    s._signal()
+            sweeps += 1
+            if sweeps % RECHECK_SWEEPS == 0 or not self.watched():
+                for topic in TOPICS:
+                    self.hub.notify(topic)
+            elif last is not None and now != last:
+                self.hub.notify("terminals")
+            last = now
+            if self.reader is not None:   # nothing announces it either; three fields in memory
+                try:
+                    seen = self._publisher()
+                except Exception:
+                    seen = publisher
+                if publisher is not None and seen != publisher:
+                    self.hub.notify("decisions")
+                publisher = seen
+            if self.booster is not None:
+                self.booster.recheck(getattr(self.pty_manager, "sessions", None))
 
     def stop(self):
         loop, server, thread = self._loop, self._server, self._thread
@@ -216,6 +331,10 @@ class WebSocketServer:
 
     async def _handler(self, websocket):
         session_id = self._request_path(websocket)
+        if session_id == PUSH_ID:
+            if await self.authenticate_handshake(websocket):
+                await self._push(websocket)
+            return
 
         session = self.pty_manager.get_session(session_id)
         if not session:
@@ -227,64 +346,207 @@ class WebSocketServer:
         if not await self.authenticate_handshake(websocket):
             return
 
-        # Two concurrent tasks: PTY -> WS and WS -> PTY
-        read_task = asyncio.create_task(self._pty_to_ws(session, websocket))
-        write_task = asyncio.create_task(self._ws_to_pty(session, websocket))
+        # Two concurrent tasks: PTY -> WS and WS -> PTY.
+        pace = Pace(session)
+        pace.set(0.0)   # until this page says otherwise
+        await self._until_either(session_id,
+                                 self._pty_to_ws(session, websocket, pace),
+                                 self._ws_to_pty(session, websocket, pace))
 
+    @staticmethod
+    async def _until_either(session_id, sender, receiver):
+        """Run both halves of a connection until one ends, then stop the other: a sender asleep
+        with nothing to send would otherwise outlive the socket, and swallow the output meant
+        for the next one."""
+        tasks = [asyncio.create_task(sender), asyncio.create_task(receiver)]
         try:
-            await asyncio.gather(read_task, write_task)
-        except Exception as exc:
-            if isinstance(exc, websockets.exceptions.ConnectionClosed):
-                print(
-                    f"[ws] session={session_id} closed "
-                    f"code={exc.code} reason={exc.reason!r}"
-                )
-            else:
-                print(f"[ws] session={session_id} handler stopped ({type(exc).__name__})")
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                exc = task.exception()
+                if isinstance(exc, websockets.exceptions.ConnectionClosed):
+                    print(f"[ws] session={session_id} closed code={exc.code} reason={exc.reason!r}")
+                elif exc is not None:
+                    print(f"[ws] session={session_id} handler stopped ({type(exc).__name__})")
         finally:
-            read_task.cancel()
-            write_task.cancel()
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
-    async def _pty_to_ws(self, session, websocket):
-        """Read from PTY, send to WebSocket."""
-        sum_start, sum_chunks, sum_chars = time.monotonic(), 0, 0
-        empty_reads = 0
+    # ---------- push (terminal/push.py) ----------
+    async def _push(self, websocket):
+        """What the UI used to poll for, sent when it changes. Everything once on connect."""
+        loop = asyncio.get_running_loop()
+        dirty, wake = set(TOPICS), asyncio.Event()
+        wake.set()
+
+        def mark(topic):
+            dirty.add(topic)
+            wake.set()
+
+        def on_change(topic):   # any thread -> this loop
+            if topic in TOPICS:
+                loop.call_soon_threadsafe(mark, topic)
+
+        self.hub.subscribe(on_change)
+        try:
+            await self._until_either(PUSH_ID, self._push_changes(websocket, dirty, wake),
+                                     self._push_requests(websocket))
+        finally:
+            self.hub.unsubscribe(on_change)
+
+    async def _push_changes(self, websocket, dirty, wake):
+        sigs, sent = {}, {}
         while True:
+            await wake.wait()
+            await asyncio.sleep(PUSH_SETTLE_S)
+            wake.clear()
+            topics = [t for t in TOPICS if t in dirty]
+            dirty.clear()
+            for topic in topics:
+                text = await asyncio.to_thread(self._push_text, topic, sigs)
+                if text is not None and sent.get(topic) != text:
+                    sent[topic] = text
+                    await websocket.send(text)
+
+    _TOPIC_READS = {"terminals": "get_terminals", "work_items": "list_work_items",
+                    "closed_tabs": "list_closed_tabs"}
+
+    def _push_text(self, topic: str, sigs: dict) -> str | None:
+        """The topic's message, or None when its files are the ones already sent (`sigs`)."""
+        if self.reader is None:
+            return None
+        try:
+            sig = self._topic_sig(topic)
+            if sig is not None and sigs.get(topic) == sig:
+                return None
+            if topic == "decisions":
+                # How many there are, never which: the list carries one-use operator
+                # capabilities, which leave this process through the bridge and nowhere else.
+                data = {"pending": len(agent_decisions.list_pending_decisions()),
+                        "control": self.reader("get_agent_control_state"),
+                        "publisher": self._publisher(),
+                        "version": repr(sig)}
+            else:
+                data = self.reader(self._TOPIC_READS[topic])
+                if topic == "work_items" and data.get("_load_failed"):
+                    # Read in the middle of a replace: an empty list that is not true. Again soon.
+                    retry = threading.Timer(0.5, self.hub.notify, (topic,))
+                    retry.daemon = True
+                    retry.start()
+                    return None
+            text = json.dumps({"t": topic, "data": data}, ensure_ascii=False)
+            sigs[topic] = sig
+            return text
+        except Exception as exc:
+            print(f"[push] {topic} failed ({type(exc).__name__})")
+            return None
+
+    def _topic_sig(self, topic: str):
+        """What a topic's content comes from on disk; None for the tabs, which live in memory."""
+        if topic == "work_items":
+            return work_items.store_sig()
+        if topic == "closed_tabs":
+            return recent_closed.sig() or "none"
+        if topic == "decisions":
+            return agent_decisions.journal_sig(), repr(self._publisher())
+        return None
+
+    def _publisher(self) -> dict:
+        """The part of the Hermes publisher's status the UI shows (its counters always move)."""
+        status = self.reader("get_hermes_publisher_status") or {}
+        return {k: status.get(k) for k in ("state", "reason", "last_error")}
+
+    async def _push_requests(self, websocket):
+        async for message in websocket:
             try:
-                now = time.monotonic()
-                if sum_chunks and now - sum_start >= 2.0:
-                    log_output_summary(session.id, sum_chunks, sum_chars, now - sum_start)
-                    sum_start, sum_chunks, sum_chars = now, 0, 0
-                elif not sum_chunks:
-                    sum_start = now
-                data = session.read()
+                msg = json.loads(message)
+                if msg.get("type") == "read":
+                    await websocket.send(await asyncio.to_thread(self._push_answer, msg))
+                elif msg.get("type") == "log" and self.log_sink is not None:
+                    await asyncio.to_thread(self.log_sink, msg.get("records"))
+            except (ValueError, AttributeError):
+                continue   # not a message of ours
+
+    def _push_answer(self, msg: dict) -> str:
+        name = msg.get("name")
+        try:
+            if name not in PUSH_READS or self.reader is None:
+                raise PermissionError(f"not readable here: {name}")
+            return json.dumps({"id": msg.get("id"), "ok": True, "data": self.reader(name)},
+                              ensure_ascii=False)
+        except Exception as exc:
+            return json.dumps({"id": msg.get("id"), "ok": False, "error": f"{type(exc).__name__}: {exc}"})
+
+    async def _pty_to_ws(self, session, websocket, pace=None):
+        """Read from PTY, send to WebSocket."""
+        loop = asyncio.get_running_loop()
+        wake = asyncio.Event()
+
+        def on_output():   # reader thread -> this loop
+            loop.call_soon_threadsafe(wake.set)
+
+        evented = hasattr(session, "add_output_listener")
+        if evented:
+            session.add_output_listener(on_output)
+        read = getattr(session, "read_batch", session.read)
+        empty_reads = 0
+        try:
+            while True:
+                wake.clear()   # before the read: output landing after it sets the event again
+                data = read()
                 if data:
                     empty_reads = 0
-                    sum_chunks += 1
-                    sum_chars += len(data)
+                    self._count_output(loop, session.id, len(data))
                     log_input_boundary("pty->ws", data, session_id=session.id)
                     await websocket.send(data)
+                    if pace is not None:
+                        await pace.rest(loop.time())
                 elif hasattr(session, "is_alive") and not session.is_alive:
                     print(f"[ws] session={session.id} PTY exited")
                     await websocket.close(1011, "PTY exited")
                     break
+                elif evented:
+                    await wake.wait()
                 else:
                     await asyncio.sleep(idle_poll_delay(empty_reads))
                     empty_reads += 1
-            except Exception as exc:
-                print(f"[ws] session={session.id} PTY->WS stopped ({type(exc).__name__})")
-                break
+        except Exception as exc:
+            print(f"[ws] session={session.id} PTY->WS stopped ({type(exc).__name__})")
+        finally:
+            if evented:
+                session.remove_output_listener(on_output)
 
-    async def _ws_to_pty(self, session, websocket):
+    def _count_output(self, loop, session_id: str, chars: int) -> None:
+        """The "[pty->ws.sum]" trail: one line per tab per window with traffic, all written by
+        one timer that exists only while there is something to write."""
+        if not self._sums:
+            loop.call_later(OUTPUT_SUMMARY_S, self._log_sums)
+        entry = self._sums.setdefault(session_id, [time.monotonic(), 0, 0])
+        entry[1] += 1
+        entry[2] += chars
+
+    def _log_sums(self) -> None:
+        sums, self._sums = self._sums, {}
+        now = time.monotonic()
+        for session_id, (first, chunks, chars) in sums.items():
+            log_output_summary(session_id, chunks, chars, now - first)
+
+    async def _ws_to_pty(self, session, websocket, pace=None):
         """Read from WebSocket, write to PTY."""
         async for message in websocket:
             try:
-                # Check for control messages (resize)
-                if isinstance(message, str) and message.startswith('{"type"'):
+                # Control messages. By prefix (JSON.stringify keeps the key order): an SDK tab's
+                # own messages are JSON too, up to 16 MB of pasted images, and are parsed once,
+                # by the session.
+                if isinstance(message, str) and message.startswith(_CONTROL_PREFIXES):
                     msg = json.loads(message)
                     if msg.get("type") == "resize":
                         session.resize(msg["cols"], msg["rows"])
-                        continue
+                    elif pace is not None:
+                        pace.set(msg.get("every"))
+                        if self.booster is not None:
+                            (self.booster.show if msg.get("visible") else self.booster.hide)(session)
+                    continue
                 text = message if isinstance(message, str) else message.decode()
                 log_input_boundary("ws->pty", text, session_id=session.id)
                 session.write(text)

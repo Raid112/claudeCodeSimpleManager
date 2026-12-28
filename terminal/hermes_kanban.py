@@ -159,6 +159,9 @@ class KanbanEventsPublisher(HermesEventsPublisher):
         super().tick()
         self.flush_due()
 
+    def _quiet_s(self) -> float:
+        return 0 if self._pending else super()._quiet_s()   # a batch is waiting for its 45 s
+
     def flush_due(self, force: bool = False) -> bool:
         if not self._pending or self._pending_since is None:
             return False

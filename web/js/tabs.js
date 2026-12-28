@@ -2,10 +2,13 @@
  * Tab bar — manages terminal tabs UI.
  */
 
+if (typeof PieceList === 'undefined' && typeof require === 'function') Object.assign(globalThis, require('./pieces.js'));
+
 class TabBar {
     constructor(container, app) {
         this.container = container;
         this.app = app;
+        this._list = new PieceList(container, (root) => this._bindEvents(root));   // one piece per tab
         // Roda vertical rola a barra na horizontal quando as abas passam do espaço.
         if (container.addEventListener) container.addEventListener('wheel', (e) => {
             if (container.scrollWidth <= container.clientWidth || Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;
@@ -47,8 +50,15 @@ class TabBar {
         return nm ? nm.slice(0, 12) : 'TODO';   // o resto o CSS corta (.tab-stub tem max-width)
     }
 
+    /** The countdowns move with the clock: rewrites the ones that show another number. */
+    updateLabels() {
+        if (!this.app._isRenaming) this.render({ onlyIfChanged: true });
+    }
+
+    /** `onlyIfChanged`: touch only the tabs that differ from the last render. An explicit render()
+     * rebuilds them all: callers use it to discard DOM they edited in place (rename input). */
     render(opts = {}) {
-        let html = '';
+        const pieces = [];
 
         // Gaveta: com um work item travado, só as abas DELE ficam expandidas; as outras viram
         // stub (barra de cor + dot + key). Nada some — um clique reabre. A aba ATIVA nunca
@@ -109,7 +119,7 @@ class TabBar {
             const fullName = (wi && wi.source === 'teams' && !info.customName) ? wi.title : displayName;
             const full = `${wi ? this._keyLabel(wi) + ' · ' : ''}${fullName}`;
 
-            html += `<div class="tab ${isActive ? 'active' : ''} ${stub ? 'stub' : ''} status-${dotClass}"`
+            let html = `<div class="tab ${isActive ? 'active' : ''} ${stub ? 'stub' : ''} status-${dotClass}"`
                   + ` data-id="${id}" draggable="true" style="--c:${color}" title="${this._esc(full)}">`;
             html += `<span class="tab-bar-c"></span>`;
             html += `<span class="tab-dot ${dotClass}"></span>`;
@@ -127,17 +137,12 @@ class TabBar {
                 html += `<span class="tab-close" data-id="${id}" title="Fechar">×</span>`;
             }
             html += `</div>`;
+            pieces.push(html);
         }
 
-        // The status poll calls this every 2 s. Rebuilding an identical DOM costs layout and
-        // paint and restarts every CSS animation, so the poll skips it. An explicit render()
-        // always rebuilds: callers use it to discard DOM they edited in place (rename input).
-        if (opts.onlyIfChanged && html === this._lastHtml) return;
-        this._lastHtml = html;
-        const keep = this.container.scrollLeft;
-        this.container.innerHTML = html;
-        this.container.scrollLeft = keep;
-        this._bindEvents();
+        const keep = opts.onlyIfChanged ? 0 : this.container.scrollLeft;
+        if (!this._list.render(pieces, !opts.onlyIfChanged)) return;
+        if (keep) this.container.scrollLeft = keep;
         // Aba ativa sempre visível (troca por atalho/sidebar com a barra rolada).
         const act = this.app.activeTerminalId;
         if (act !== this._lastActive) {
@@ -163,7 +168,7 @@ class TabBar {
         const title = urgency === 'expired'
             ? 'Cache expirado — envie qualquer coisa para renovar'
             : `Cache renova em ${label}`;
-        return `<span class="cache-timer ${urgency}" title="${title}">${label}</span>`;
+        return `<span class="cache-timer ${urgency}" title="${title}" data-live>${label}</span>`;
     }
 
     _startRename(labelEl, sessionId) {
@@ -212,9 +217,10 @@ class TabBar {
         input.addEventListener('click', (e) => e.stopPropagation());
     }
 
-    _bindEvents() {
+    /** Listeners of the elements under `root`: the bar, or one tab just rebuilt. */
+    _bindEvents(root = this.container) {
         // Tab click -> switch
-        this.container.querySelectorAll('.tab').forEach(el => {
+        root.querySelectorAll('.tab').forEach(el => {
             el.addEventListener('click', (e) => {
                 if (e.target.closest('.tab-close') || e.target.closest('.tab-link')) return;
                 this.app.switchToTerminal(el.dataset.id);
@@ -222,7 +228,7 @@ class TabBar {
         });
 
         // Link icon -> open the link popover for this tab
-        this.container.querySelectorAll('.tab-link').forEach(el => {
+        root.querySelectorAll('.tab-link').forEach(el => {
             el.addEventListener('click', (e) => {
                 e.stopPropagation();
                 if (window.app.workItemsUI) window.app.workItemsUI.openLinkPopover(el.dataset.link);
@@ -230,7 +236,7 @@ class TabBar {
         });
 
         // Right-click on label -> rename (stub não tem label; vira aba cheia ao ser clicada)
-        this.container.querySelectorAll('.tab-label').forEach(el => {
+        root.querySelectorAll('.tab-label').forEach(el => {
             el.addEventListener('contextmenu', (e) => {
                 e.preventDefault();
                 e.stopPropagation();
@@ -239,7 +245,7 @@ class TabBar {
         });
 
         // Repaint button -> force a full redraw of a garbled terminal (no restart)
-        this.container.querySelectorAll('.tab-repaint').forEach(el => {
+        root.querySelectorAll('.tab-repaint').forEach(el => {
             el.addEventListener('click', (e) => {
                 e.stopPropagation();
                 const entry = this.app.terminals && this.app.terminals[el.dataset.id];
@@ -249,7 +255,7 @@ class TabBar {
         });
 
         // "mod off" badge -> respawn this tab on the --settings hooks path (plan D7)
-        this.container.querySelectorAll('.tab-modoff').forEach(el => {
+        root.querySelectorAll('.tab-modoff').forEach(el => {
             el.addEventListener('click', (e) => {
                 e.stopPropagation();
                 const entry = this.app.terminals && this.app.terminals[el.dataset.id];
@@ -261,7 +267,7 @@ class TabBar {
         });
 
         // Restart button -> kill + respawn the CLI with --resume under the same tab
-        this.container.querySelectorAll('.tab-restart').forEach(el => {
+        root.querySelectorAll('.tab-restart').forEach(el => {
             el.addEventListener('click', (e) => {
                 e.stopPropagation();
                 const entry = this.app.terminals && this.app.terminals[el.dataset.id];
@@ -274,7 +280,7 @@ class TabBar {
 
         // Close button -> close ceremony (transition/comment/archive) for linked tabs,
         // direct close otherwise. Shift-click always closes directly (skip ceremony).
-        this.container.querySelectorAll('.tab-close').forEach(el => {
+        root.querySelectorAll('.tab-close').forEach(el => {
             el.addEventListener('click', (e) => {
                 e.stopPropagation();
                 const id = el.dataset.id;
@@ -288,7 +294,7 @@ class TabBar {
         });
 
         // Middle-click on tab -> close (like browsers)
-        this.container.querySelectorAll('.tab').forEach(el => {
+        root.querySelectorAll('.tab').forEach(el => {
             el.addEventListener('auxclick', (e) => {
                 if (e.button === 1) {
                     e.preventDefault();
@@ -298,7 +304,7 @@ class TabBar {
         });
 
         // Drag to reorder tabs
-        this.container.querySelectorAll('.tab').forEach(el => {
+        root.querySelectorAll('.tab').forEach(el => {
             el.addEventListener('dragstart', (e) => {
                 e.dataTransfer.setData('text/plain', el.dataset.id);
                 e.dataTransfer.effectAllowed = 'move';

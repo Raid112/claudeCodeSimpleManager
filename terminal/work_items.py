@@ -32,12 +32,13 @@ import re
 import json
 import time
 import uuid
-import glob
+import marshal
 import functools
 import threading
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
 
+from terminal.files import ensure_dir, file_sig, open_append
 from terminal.hook_state import get_data_dir
 
 SCHEMA_VERSION = 1
@@ -121,9 +122,18 @@ def _work_log_path() -> Path:
 
 
 def _events_dir() -> Path:
-    d = get_data_dir() / "events"
-    d.mkdir(parents=True, exist_ok=True)
-    return d
+    return ensure_dir(get_data_dir() / "events")
+
+
+def _event_partitions() -> list[str]:
+    """Paths of every event partition (glob without the regex and the per-name stat)."""
+    root = str(_events_dir())
+    try:
+        with os.scandir(root) as it:
+            return [os.path.join(root, e.name) for e in it
+                    if e.name.startswith("events-") and e.name.endswith(".jsonl")]
+    except OSError:
+        return []
 
 
 def _event_file(session_key: str, ts: float) -> Path:
@@ -162,7 +172,34 @@ def _empty_store() -> dict:
 
 
 # ---------- snapshot ----------
+# The parsed store of the last file version seen: (path, file_sig, marshalled data). Readers
+# far outnumber writers, and marshal gives each caller its own copy to mutate for a fraction
+# of what reading and parsing the file again costs. The blob is made here from JSON this
+# process parsed and lives only in memory: marshal never sees bytes from disk or the network.
+_STORE_CACHE: tuple | None = None
+
+
+def store_sig() -> tuple | None:
+    """Changes when work_items.json changes (None: no file)."""
+    return file_sig(_store_path())
+
+
 def load_store() -> dict:
+    global _STORE_CACHE
+    path, sig = str(_store_path()), store_sig()   # sig before the read: see hook_state.read_state
+    cached = _STORE_CACHE
+    if cached is not None and sig is not None and cached[0] == path and cached[1] == sig:
+        return marshal.loads(cached[2])
+    data = _read_store()
+    if sig is not None and not data.get(_LOAD_FAILED):
+        try:
+            _STORE_CACHE = (path, sig, marshal.dumps(data))
+        except ValueError:
+            _STORE_CACHE = None
+    return data
+
+
+def _read_store() -> dict:
     try:
         with open(_store_path(), "r", encoding="utf-8") as f:
             data = json.load(f)
@@ -781,7 +818,7 @@ def log_action(kind: str, wi: str | None = None, session: str | None = None,
     if detail is not None:
         rec["detail"] = detail
     try:
-        with open(_work_log_path(), "a", encoding="utf-8") as f:
+        with open_append(_work_log_path()) as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
     except OSError:
         pass
@@ -906,7 +943,7 @@ def log_event(session_key: str, event_name: str, tool_name: str | None = None,
         "claude_session_id": claude_session_id,
     }
     try:
-        with open(_event_file(session_key, ts), "a", encoding="utf-8") as f:
+        with open_append(_event_file(session_key, ts)) as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
     except OSError:
         pass
@@ -945,15 +982,10 @@ def _partition_overlaps(path: str, since: float | None, until: float | None) -> 
     events silently. Losing a wake-up is worse than parsing a file."""
     if since is None and until is None:
         return True
-    parts = Path(path).stem.split("-")  # events, YYYY, MM, DD, <key...>
-    if len(parts) < 4:
+    span = _day_span(os.path.basename(path)[7:17])   # events-YYYY-MM-DD-<key>.jsonl
+    if span is None:
         return True
-    try:
-        day = datetime.strptime("-".join(parts[1:4]), "%Y-%m-%d")
-    except ValueError:
-        return True
-    start = day.timestamp()
-    end = (day + timedelta(days=1)).timestamp()
+    start, end = span
     if since is not None and end <= since:
         return False
     if until is not None and start > until:
@@ -961,39 +993,113 @@ def _partition_overlaps(path: str, since: float | None, until: float | None) -> 
     return True
 
 
+@functools.lru_cache(maxsize=512)
+def _day_span(label: str) -> tuple[float, float] | None:
+    """[local midnight of YYYY-MM-DD, next local midnight) as timestamps; None if it does
+    not parse. Retention is 60 days, so the days repeat across hundreds of partitions."""
+    try:
+        day = datetime.strptime(label, "%Y-%m-%d")
+    except ValueError:
+        return None
+    return day.timestamp(), (day + timedelta(days=1)).timestamp()
+
+
 def read_events(since: float | None = None, until: float | None = None) -> list[dict]:
     """Glob + merge event partitions, tolerating half-written lines (Windows append)
     and old-shape records from before the session_key rekey (see _normalize_event).
 
     Partitions whose day cannot contain a record in range are skipped without being
-    opened (see _partition_overlaps)."""
+    opened (see _partition_overlaps). The partitions of today and yesterday, which a tailing
+    caller reads over and over, are parsed once and then only from where they had ended."""
     out: list[dict] = []
-    for fp in glob.glob(str(_events_dir() / "events-*.jsonl")):
+    paths = _event_partitions()
+    recent = _recent_days()
+    for fp in paths:
         if not _partition_overlaps(fp, since, until):
             continue
-        try:
-            with open(fp, "r", encoding="utf-8") as f:
-                for line in f:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        rec = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue  # skip corrupt line, keep the good ones
-                    if not isinstance(rec, dict):
-                        continue  # skip a validly-parsed non-object line (e.g. a bare number)
-                    rec = _normalize_event(rec)
-                    t = rec.get("ts", 0)
-                    if since is not None and t < since:
-                        continue
-                    if until is not None and t > until:
-                        continue
-                    out.append(rec)
-        except OSError:
-            continue
+        tailed = os.path.basename(fp)[7:17] in recent
+        for rec in (_tail_partition(fp) if tailed else _parse_partition(fp)):
+            t = rec.get("ts", 0)
+            if since is not None and t < since:
+                continue
+            if until is not None and t > until:
+                continue
+            out.append(dict(rec) if tailed else rec)
+    with _TAIL_LOCK:
+        live = set(paths)
+        for fp in [p for p in _TAIL if p not in live or os.path.basename(p)[7:17] not in recent]:
+            del _TAIL[fp]
     out.sort(key=lambda r: r.get("ts", 0))
     return out
+
+
+def _recent_days() -> set[str]:
+    now = datetime.now()
+    return {(now - timedelta(days=d)).strftime("%Y-%m-%d") for d in (-1, 0, 1)}
+
+
+def recent_events_sig() -> tuple:
+    """Changes when any event was logged today or yesterday: what a tailing caller can check
+    instead of reading. Any append moves the size, so nothing is missed whatever its ts."""
+    recent = _recent_days()
+    return tuple(sorted((os.path.basename(fp), file_sig(fp)) for fp in _event_partitions()
+                        if os.path.basename(fp)[7:17] in recent))
+
+
+def _parse_lines(lines) -> list[dict]:
+    out = []
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+        except ValueError:   # corrupt line (JSON or UTF-8): keep the good ones
+            continue
+        if not isinstance(rec, dict):
+            continue  # skip a validly-parsed non-object line (e.g. a bare number)
+        out.append(_normalize_event(rec))
+    return out
+
+
+def _parse_partition(fp: str) -> list[dict]:
+    try:
+        with open(fp, "rb") as f:
+            return _parse_lines(f)
+    except OSError:
+        return []
+
+
+_TAIL: dict[str, dict] = {}   # partition -> {"ino", "off" (end of the last whole line), "recs"}
+_TAIL_LOCK = threading.Lock()
+
+
+def _tail_partition(fp: str) -> list[dict]:
+    """Every record of a partition, parsing only what was appended since the last call. An
+    unterminated last line is offered (as before) but parsed again until its newline lands."""
+    with _TAIL_LOCK:
+        sig = file_sig(fp)
+        if sig is None:
+            _TAIL.pop(fp, None)
+            return []
+        ino, _, size = sig
+        entry = _TAIL.get(fp)
+        if entry is None or entry["ino"] != ino or size < entry["off"]:
+            entry = _TAIL[fp] = {"ino": ino, "off": 0, "recs": []}
+        if size == entry["off"]:
+            return entry["recs"]
+        try:
+            with open(fp, "rb") as f:
+                f.seek(entry["off"])
+                data = f.read()
+        except OSError:
+            return entry["recs"]
+        whole = data.rfind(b"\n") + 1
+        if whole:
+            entry["recs"].extend(_parse_lines(data[:whole].split(b"\n")))
+            entry["off"] += whole
+        rest = _parse_lines([data[whole:]])
+        return entry["recs"] + rest if rest else entry["recs"]
 
 
 def work_overview(days: int = 2) -> dict:
@@ -1064,16 +1170,11 @@ def work_overview(days: int = 2) -> dict:
 def gc_events(max_age_days: int = 60) -> None:
     """Delete event partitions whose day-in-name is older than max_age_days (local time)."""
     cutoff = (datetime.now() - timedelta(days=max_age_days)).date()
-    for fp in glob.glob(str(_events_dir() / "events-*.jsonl")):
-        name = Path(fp).stem  # events-YYYY-MM-DD-<sid>
-        parts = name.split("-")
-        if len(parts) < 4:
+    for fp in _event_partitions():
+        span = _day_span(os.path.basename(fp)[7:17])
+        if span is None:
             continue
-        try:
-            day = datetime.strptime("-".join(parts[1:4]), "%Y-%m-%d").date()
-        except ValueError:
-            continue
-        if day < cutoff:
+        if datetime.fromtimestamp(span[0]).date() < cutoff:
             try:
                 os.remove(fp)
             except OSError:

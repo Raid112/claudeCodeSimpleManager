@@ -10,6 +10,8 @@
  * History persists via bridge.set_composer_history (capped at 50 entries).
  */
 
+const CARET_IDLE_MS = 10000;
+
 class Composer {
     constructor(app) {
         this.app = app;
@@ -34,7 +36,11 @@ class Composer {
         this.menuEl = null;
 
         this._bindEvents();
-        this._loadHistory();
+    }
+
+    /** Sent messages of the last sessions (App.init, from config.json). */
+    setHistory(history) {
+        if (Array.isArray(history)) this.history = history;
     }
 
     // ---- aba SDK: autocomplete de / e destaque de ultrathink ------------------------------
@@ -134,14 +140,32 @@ class Composer {
         return true;
     }
 
-    /** Backdrop do ultrathink: espelha o texto do textarea (só alvo SDK); pinta o fundo da palavra. */
+    _blinkCaret() {
+        this._caretUntil = Date.now() + CARET_IDLE_MS;
+        if (this._caretTimer) return;
+        this.textareaEl.classList.remove('caret-still');
+        const check = () => {
+            const left = this._caretUntil - Date.now();
+            this._caretTimer = left > 0 ? setTimeout(check, left + 20) : null;
+            if (!this._caretTimer) this.textareaEl.classList.add('caret-still');
+        };
+        this._caretTimer = setTimeout(check, CARET_IDLE_MS + 20);
+    }
+
+    /** Backdrop do ultrathink: espelha o texto do textarea (só alvo SDK); pinta o fundo da palavra.
+     *  Sem a palavra no texto não há o que pintar, e a tecla não paga cópia nem medida. */
     _syncBackdrop() {
         const wrap = this.wrapEl, bd = this.backdropEl, ta = this.textareaEl;
         if (!wrap || !bd) return;
         const inst = this._activeInstance();
-        const on = !!(inst && inst.highlightsUltrathink && typeof SlashMenu !== 'undefined' && !ta.disabled);
-        wrap.classList.toggle('hl', on);
-        if (!on) { bd.textContent = ''; return; }
+        const on = !!(inst && inst.highlightsUltrathink && typeof SlashMenu !== 'undefined' && !ta.disabled
+            && /ultrathink/i.test(ta.value));
+        if (on !== !!this._backdropOn) {
+            this._backdropOn = on;
+            wrap.classList.toggle('hl', on);
+            if (!on) bd.textContent = '';
+        }
+        if (!on) return;
         const esc = (t) => t.replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
         bd.innerHTML = SlashMenu.ultrathinkSegments(ta.value)
             .map((g) => g.kw ? '<span class="ut-rainbow">' + esc(g.text) + '</span>' : esc(g.text)).join('') + '\u200b';
@@ -151,16 +175,19 @@ class Composer {
         bd.scrollTop = ta.scrollTop;
     }
 
-    async _loadHistory() {
-        try {
-            const h = await window.pywebview.api.get_composer_history();
-            if (Array.isArray(h)) this.history = h;
-        } catch (e) { /* defaults */ }
-    }
-
     _bindEvents() {
         this.textareaEl.addEventListener('keydown', (e) => this._onKeyDown(e));
-        this.textareaEl.addEventListener('input', () => { this._syncBackdrop(); this._updateMenu(); });
+        // The caret blinks while the box is in use, then stays lit: every blink is a frame drawn,
+        // and an idle window with the focus here did little else (theme.css .caret-still).
+        for (const event of ['focus', 'input', 'keydown', 'mousedown']) {
+            this.textareaEl.addEventListener(event, () => this._blinkCaret());
+        }
+        this.textareaEl.addEventListener('input', () => {
+            this._syncBackdrop();
+            this._updateMenu();
+            const inst = this._activeInstance();
+            if (inst && inst.warm && this.textareaEl.value) inst.warm();
+        });
         this.textareaEl.addEventListener('keyup', (e) => {
             // cursor andou sem digitar (setas esquerda/direita, Home/End): reavalia o token
             if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) this._updateMenu();
@@ -440,51 +467,39 @@ class Composer {
         if (this._menu && !this._slashCommands()) this._closeMenu();
     }
 
+    /** Texto, cor e trava do composer pro estado da aba ativa. Só escreve o que mudou: isto roda
+     *  a cada mudança de estado de qualquer aba. */
     _refreshTarget() {
         const sessionId = this.app.activeTerminalId;
-        if (!sessionId || !this.app.terminals[sessionId]) {
-            this.targetEl.textContent = 'Sem terminal ativo';
-            this.targetEl.className = 'composer-target stopped';
-            this.textareaEl.disabled = true;
-            this.sendBtnEl.disabled = true;
-            return;
+        const info = sessionId && this.app.terminals[sessionId];
+        let text, cls = '', off = true;
+        if (!info) {
+            text = 'Sem terminal ativo';
+            cls = 'stopped';
+        } else {
+            const name = this.app.getDisplayName(sessionId);
+            const status = info.instance.status;
+            if (!info.instance.alive) {
+                text = `→ ${name} (parado)`;
+                cls = 'stopped';
+            } else if (status === 'tooluse') {
+                text = info.instance.acceptsImages
+                    ? `→ ${name} (aprove no card acima)`
+                    : `→ ${name} (aguardando tool-use)`;
+                cls = 'tooluse';
+            } else {
+                // 'waiting' = claude is idle waiting for your input — keep composer usable,
+                // just hint at it. (Distinct from 'tooluse', which you answer in the terminal.)
+                text = status === 'waiting' ? `→ ${name} (aguardando você)` : `→ ${name}`;
+                cls = status === 'waiting' ? 'waiting' : '';
+                off = false;
+            }
         }
-        const info = this.app.terminals[sessionId];
-        const name = this.app.getDisplayName(sessionId);
-        const status = info.instance.status;
-
-        if (!info.instance.alive) {
-            this.targetEl.textContent = `→ ${name} (parado)`;
-            this.targetEl.className = 'composer-target stopped';
-            this.textareaEl.disabled = true;
-            this.sendBtnEl.disabled = true;
-            return;
-        }
-
-        if (status === 'tooluse') {
-            this.targetEl.textContent = info.instance.acceptsImages
-                ? `→ ${name} (aprove no card acima)`
-                : `→ ${name} (aguardando tool-use)`;
-            this.targetEl.className = 'composer-target tooluse';
-            this.textareaEl.disabled = true;
-            this.sendBtnEl.disabled = true;
-            return;
-        }
-
-        // 'waiting' = claude is idle waiting for your input — keep composer usable,
-        // just hint at it. (Distinct from 'tooluse', which you answer in the terminal.)
-        if (status === 'waiting') {
-            this.targetEl.textContent = `→ ${name} (aguardando você)`;
-            this.targetEl.className = 'composer-target waiting';
-            this.textareaEl.disabled = false;
-            this.sendBtnEl.disabled = false;
-            return;
-        }
-
-        this.targetEl.textContent = `→ ${name}`;
-        this.targetEl.className = 'composer-target';
-        this.textareaEl.disabled = false;
-        this.sendBtnEl.disabled = false;
+        const className = cls ? `composer-target ${cls}` : 'composer-target';
+        if (this.targetEl.textContent !== text) this.targetEl.textContent = text;
+        if (this.targetEl.className !== className) this.targetEl.className = className;
+        if (this.textareaEl.disabled !== off) this.textareaEl.disabled = off;
+        if (this.sendBtnEl.disabled !== off) this.sendBtnEl.disabled = off;
     }
 
     focus() {

@@ -5,8 +5,10 @@ pywebview JS API bridge — exposes Python functions to JavaScript.
 import json
 import os
 import secrets
+import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import webbrowser
 import webview
@@ -19,6 +21,8 @@ from terminal import agent_contracts
 from terminal import hermes_events
 from terminal import ui_log
 from terminal import recent_closed
+from terminal.files import file_sig
+from terminal.push import PUSH_ID
 from terminal.agent_contracts import ACTION_SEND_PROMPT, EXECUTION_SENT, EXECUTION_UNKNOWN
 from terminal.input_protocol import InputProtocolError
 
@@ -75,10 +79,17 @@ DEFAULT_LAYOUT = {"split_ratio": 0.6, "composer_collapsed": False,
 _SIDEBAR_SECTIONS = {"doing", "queued", "waiting", "avulso", "nova", "closed"}
 
 
+_CONFIG_TEXT: tuple | None = None   # (path, file_sig, text) of the version last read
+
+
 def _load_config() -> dict:
-    if CONFIG_PATH.exists():
-        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-            config = json.load(f)
+    global _CONFIG_TEXT
+    sig = file_sig(CONFIG_PATH)
+    if sig is not None:
+        if _CONFIG_TEXT is None or _CONFIG_TEXT[:2] != (CONFIG_PATH, sig):
+            with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+                _CONFIG_TEXT = (CONFIG_PATH, sig, f.read())
+        config = json.loads(_CONFIG_TEXT[2])   # each caller gets its own to change
     else:
         config = {"terminal_type": "claude", "groups": []}
     # Backfill defaults for forward-compat
@@ -113,6 +124,8 @@ def _load_sessions() -> dict:
 
 
 def _save_sessions(sessions: dict):
+    if sessions == _read_sessions_file(SESSIONS_PATH):
+        return   # two fsynced writes to leave the file as it was
     _atomic_dump(SESSIONS_PATH, sessions)
     if sessions.get("tabs"):
         try:
@@ -123,6 +136,12 @@ def _save_sessions(sessions: dict):
 
 class Bridge:
     """Exposed to JS as window.pywebview.api"""
+
+    # threading.Event set when the task tools and the gateway are up; None = nothing to wait
+    # for. main.py starts them beside the window, and a claude tab asks for its MCP tools as
+    # it boots, so no tab opens before. (On the class: a Bridge made before this code existed
+    # gets it through the soft reload.)
+    services_ready = None
 
     # Fixed namespace for deriving the host dispatch request_id (see
     # _host_dispatch_request_id). Arbitrary but must never change, or a retry
@@ -410,6 +429,8 @@ class Bridge:
     ) -> dict:
         """``suspended=True`` (restore of a parked task's tab) registers the tab
         without a process; honored only while ``suspend_waiting`` is on."""
+        if self.services_ready is not None:
+            self.services_ready.wait(10)
         if terminal_type is None:
             terminal_type = self.get_terminal_type()
         session = self.pty_manager.create_session(
@@ -439,6 +460,27 @@ class Bridge:
             "suspended": session.suspended,
             "sdk": getattr(session, "mode", "") == "sdk",
         }
+
+    def open_terminals(self, specs: list, first: int = 0) -> list:
+        """open_terminal for a whole saved session in one call: one bridge round trip instead
+        of one per tab, and the processes start side by side. Each spec is open_terminal's
+        keyword arguments. `first` is the tab the user will see: it starts alone, ahead of
+        the rest. Answers in the order given; a tab that failed is {"error": ...}."""
+        def one(spec):
+            try:
+                return self.open_terminal(**spec)
+            except Exception as exc:  # noqa: BLE001 - one bad tab must not cost the others
+                return {"error": f"{type(exc).__name__}: {exc}"}
+
+        specs = [s for s in specs if isinstance(s, dict)] if isinstance(specs, list) else []
+        out: list = [None] * len(specs)
+        order = sorted(range(len(specs)), key=lambda i: i != first)
+        if order:
+            out[order[0]] = one(specs[order[0]])
+            with ThreadPoolExecutor(max_workers=6, thread_name_prefix="open-tab") as pool:
+                for i, answer in zip(order[1:], pool.map(lambda i: one(specs[i]), order[1:])):
+                    out[i] = answer
+        return out
 
     @staticmethod
     def _suspend_waiting_enabled() -> bool:
@@ -485,6 +527,25 @@ class Bridge:
 
     def get_ws_port(self) -> int:
         return self.ws_server.actual_port
+
+    def get_boot(self) -> dict:
+        """What the page needs before its first paint, in one round trip. The rest (tabs, work
+        items, closed tabs, decisions) comes over the push channel as soon as it connects."""
+        config = _load_config()
+        return {
+            "ws_port": self.ws_server.actual_port,
+            "push": self.get_push_channel(),
+            "layout": config.get("layout", dict(DEFAULT_LAYOUT)),
+            "groups": config.get("groups", []),
+            "terminal_type": config.get("terminal_type", "claude"),
+            "composer_history": config.get("composer_history", []),
+            "sessions": self.load_sessions(),
+        }
+
+    def get_push_channel(self) -> dict:
+        """Where the page listens for changes (terminal/push.py), with a one-use capability."""
+        return {"port": self.ws_server.actual_port, "id": PUSH_ID,
+                "capability": self.ws_server.issue_capability(PUSH_ID)}
 
     # ---------- Hermes proposal review (UI-only authority) ----------
     def _purge_expired_capabilities(self) -> None:
@@ -909,6 +970,10 @@ class Bridge:
             return
         prev = {t.get("session_key"): t for t in (_read_sessions_file(SESSIONS_PATH) or {}).get("tabs", [])
                 if isinstance(t, dict) and t.get("session_key")}
+        # The dict is in opening order (the tab on screen first, the others in parallel): the tab
+        # bar's order is the file's. New tabs go last.
+        position = {key: i for i, key in enumerate(prev)}
+        sessions.sort(key=lambda s: position.get(s.session_key, len(position)))
         tabs = []
         for i, session in enumerate(sessions):
             old = prev.get(session.session_key, {})

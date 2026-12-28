@@ -35,6 +35,50 @@ function openExternalUrl(uri) {
     }
 }
 
+/**
+ * The cursor's blink, by hand. xterm draws it with an endless CSS animation, which keeps the
+ * browser styling and painting 60 times a second for as long as a terminal has focus: measured,
+ * it was most of what the idle app cost. Here one class flips twice a second (theme.css
+ * `.cursor-off`) and only while the terminal is being used: IDLE_MS after the last key the
+ * cursor stays lit and nothing runs.
+ */
+const CursorBlink = {
+    PERIOD_MS: 530,
+    IDLE_MS: 10000,
+    _el: null,
+    _timer: null,
+    _until: 0,
+
+    /** Focus or a key in `el` (an .xterm element): cursor lit, blinking from here on. */
+    touch(el) {
+        if (!el) return;
+        if (this._el !== el) this.stop();
+        this._el = el;
+        this._until = Date.now() + this.IDLE_MS;
+        if (el._cursorOff) this._set(false);
+        if (this._timer) return;
+        this._timer = setInterval(() => {
+            if (Date.now() >= this._until) this.stop();
+            else this._set(!this._el._cursorOff);
+        }, this.PERIOD_MS);
+    },
+
+    stop() {
+        clearInterval(this._timer);
+        this._timer = null;
+        if (this._el) this._set(false);
+        this._el = null;
+    },
+
+    _set(off) {
+        this._el._cursorOff = off;
+        this._el.classList.toggle('cursor-off', off);
+    },
+};
+
+/** Output quieter than this = the program stopped working (tabs with no hook state). */
+const OUTPUT_IDLE_MS = 3000;
+
 class TerminalInstance {
     /** Audio context for notification sounds (shared across instances) */
     static _audioCtx = null;
@@ -84,7 +128,11 @@ class TerminalInstance {
         } catch (e) { /* ignore audio errors */ }
     }
 
-    constructor(sessionId, wsPort, container, wsCapability) {
+    /**
+     * `opts`: cols, rows = the size the PTY was started with; visible = on screen now (a tab
+     * that is not gets its xterm opened, i.e. its DOM built, the first time it is shown).
+     */
+    constructor(sessionId, wsPort, container, wsCapability, opts = {}) {
         this.sessionId = sessionId;
         this.wsPort = wsPort;
         this.wsCapability = wsCapability;
@@ -102,15 +150,13 @@ class TerminalInstance {
         // Output trail for the "screen freezes, input reaches claude" bug: chunks received vs
         // chunks xterm finished parsing. `pending` stuck > 0 means xterm stalled; no chunks
         // while backend [pty->ws.sum] keeps counting means the socket path stalled.
+        // The timer exists only while there is something to report.
         this._rxStats = { chunks: 0, chars: 0, parsed: 0, pending: 0 };
-        this._rxTimer = setInterval(() => {
-            const rx = this._rxStats;
-            if (!rx.chunks && !rx.pending) return;
-            if (typeof UiLog !== 'undefined') {
-                UiLog.push('ws.rx', { session: this.sessionId, chunks: rx.chunks, chars: rx.chars, parsed: rx.parsed, pending: rx.pending });
-            }
-            rx.chunks = 0; rx.chars = 0; rx.parsed = 0;
-        }, 5000);
+        this._rxTimer = null;
+        this._idleTimer = null;     // _watchIdle
+        this._visible = !!opts.visible;
+        // The size the PTY has. A resize that finds the socket closed is sent when it opens.
+        this._ptySize = opts.cols && opts.rows ? { cols: opts.cols, rows: opts.rows } : null;
 
         this._reconnectController = new ReconnectController(
             () => this._requestReconnect(),
@@ -129,7 +175,7 @@ class TerminalInstance {
 
         // Authoritative state pushed from backend hooks (claude only). null until
         // the first hook event fires; while null we fall back to output heuristics.
-        // Set by App.refreshStatus from get_terminals().state.
+        // Set by App._applyTerminals from get_terminals().state.
         this.backendState = null;
         // Wall-clock ms of the hook event that set backendState (state_ts*1000).
         // Used to detect that claude resumed streaming after a 'waiting' state
@@ -152,13 +198,29 @@ class TerminalInstance {
         // null = no message sent yet; timer hidden.
         this.lastUserMessageTime = null;
 
-        // Create xterm.js terminal
-        this.term = new Terminal({
+        this.term = this._createTerm(opts);
+        if (this._visible) this._openTerm();
+
+        // Auto-fit when container resizes (ignore zero-dimension callbacks)
+        this._resizeObserver = new ResizeObserver((entries) => {
+            const entry = entries[0];
+            if (entry && entry.contentRect.height > 0 && entry.contentRect.width > 0) {
+                this.fit();
+            }
+        });
+        this._resizeObserver.observe(container);
+
+        this._connectWs(wsPort);
+        this._watchIdle();
+    }
+
+    static get termOptions() {
+        return {
             theme: TERMINAL_THEME,
             // web/fonts (theme.css @font-face). App.init espera ela carregar antes do restore.
             fontFamily: "'OpenMono Nerd', 'Cascadia Code', 'Consolas', 'Courier New', monospace",
             fontSize: 14,
-            cursorBlink: true,
+            cursorBlink: false,   // CursorBlink
             cursorStyle: 'bar',
             allowProposedApi: true,
             scrollback: 5000,
@@ -169,26 +231,69 @@ class TerminalInstance {
                 activate: (event, uri) => openExternalUrl(uri),
                 allowNonHttpProtocols: false,
             },
+        };
+    }
+
+    /** The xterm.js terminal: parses output from the start, draws nothing until _openTerm. */
+    _createTerm(opts) {
+        const size = opts.cols && opts.rows ? { cols: opts.cols, rows: opts.rows } : {};
+        const term = new Terminal({ ...TerminalInstance.termOptions, ...size });
+        this.fitAddon = new FitAddon.FitAddon();
+        term.loadAddon(this.fitAddon);
+        term.loadAddon(new WebLinksAddon.WebLinksAddon((event, uri) => openExternalUrl(uri)));
+
+        // Follow toggles only on user-driven scroll: up → stop following, back to bottom → resume.
+        term.onScroll(() => {
+            if (this._userScrolling) {
+                const buf = term.buffer.active;
+                this.autoFollow = buf.viewportY >= buf.baseY;
+            }
+            this._updateScrollBtn();
         });
 
-        // Load addons
-        this.fitAddon = new FitAddon.FitAddon();
-        this.term.loadAddon(this.fitAddon);
-        this.term.loadAddon(new WebLinksAddon.WebLinksAddon((event, uri) => openExternalUrl(uri)));
+        // Intercept Ctrl+V (paste) and Ctrl+C (copy when selection exists)
+        term.attachCustomKeyEventHandler((ev) => {
+            if (ev.type !== 'keydown') return true;
+            if (ev.ctrlKey && ev.key === 'v') {
+                ev.preventDefault();
+                navigator.clipboard.readText().then((text) => {
+                    if (text) this.sendPaste(text);
+                });
+                return false; // prevent xterm from sending \x16
+            }
+            if (ev.ctrlKey && ev.key.toLowerCase() === 'c' && term.hasSelection()) {
+                this._copySelection();
+                return false; // prevent sending SIGINT when copying
+            }
+            return true;
+        });
 
-        // Open terminal in container
+        // Handle input -> send to PTY. Do NOT force scroll here; autoFollow controls following.
+        term.onData((data) => {
+            if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+                this.ws.send(data);
+            }
+            // Reset cache timer on Enter, but only if NOT confirming a tool-use prompt.
+            // Tool-use 'y'/'n' + Enter shouldn't be treated as a chat turn.
+            if (data.includes('\r') && this.status !== 'tooluse') {
+                this.lastUserMessageTime = Date.now();
+            }
+        });
+
+        term.onKey(() => CursorBlink.touch(term.element));
+        term.onResize(() => this._sendSize());
+        return term;
+    }
+
+    /** Build the terminal's DOM. Once, when the tab is first on screen: 14 restored tabs used
+     * to build 14 of them before the first could be used. */
+    _openTerm() {
+        if (this._opened) return;
+        this._opened = true;
+        const container = this.container;
         this.term.open(container);
         // Don't fit here — container may be display:none (0 dimensions).
         // fit() will be called by switchToTerminal() or ResizeObserver.
-
-        // Auto-fit when container resizes (ignore zero-dimension callbacks)
-        this._resizeObserver = new ResizeObserver((entries) => {
-            const entry = entries[0];
-            if (entry && entry.contentRect.height > 0 && entry.contentRect.width > 0) {
-                this.fit();
-            }
-        });
-        this._resizeObserver.observe(container);
 
         // "Scroll to bottom" button — appears when user scrolls up
         this._scrollBtn = document.createElement('button');
@@ -213,36 +318,6 @@ class TerminalInstance {
             this._userScrollTimer = setTimeout(() => { this._userScrolling = false; }, 200);
         }, { passive: true });
 
-        // Follow toggles only on user-driven scroll: up → stop following, back to bottom → resume.
-        this.term.onScroll(() => {
-            if (this._userScrolling) {
-                const buf = this.term.buffer.active;
-                this.autoFollow = buf.viewportY >= buf.baseY;
-            }
-            this._updateScrollBtn();
-        });
-        this.term.onLineFeed(() => this._updateScrollBtn());
-
-        // Connect WebSocket
-        this._connectWs(wsPort);
-
-        // Intercept Ctrl+V (paste) and Ctrl+C (copy when selection exists)
-        this.term.attachCustomKeyEventHandler((ev) => {
-            if (ev.type !== 'keydown') return true;
-            if (ev.ctrlKey && ev.key === 'v') {
-                ev.preventDefault();
-                navigator.clipboard.readText().then((text) => {
-                    if (text) this.sendPaste(text);
-                });
-                return false; // prevent xterm from sending \x16
-            }
-            if (ev.ctrlKey && ev.key.toLowerCase() === 'c' && this.term.hasSelection()) {
-                this._copySelection();
-                return false; // prevent sending SIGINT when copying
-            }
-            return true;
-        });
-
         // copyOnSelect: copy as soon as the mouse selection is released. The new
         // Claude CLI re-renders constantly (spinner/status line), and each incoming
         // write can clear the selection before Ctrl+C fires — so Ctrl+C would miss
@@ -251,31 +326,89 @@ class TerminalInstance {
             if (this.term.hasSelection()) this._copySelection();
         });
 
-        // Handle input -> send to PTY. Do NOT force scroll here; autoFollow controls following.
-        this.term.onData((data) => {
-            if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-                this.ws.send(data);
-            }
-            // Reset cache timer on Enter, but only if NOT confirming a tool-use prompt.
-            // Tool-use 'y'/'n' + Enter shouldn't be treated as a chat turn.
-            if (data.includes('\r') && this.status !== 'tooluse') {
-                this.lastUserMessageTime = Date.now();
-            }
-        });
+        const input = this.term.textarea;
+        if (input) {
+            input.addEventListener('focus', () => CursorBlink.touch(this.term.element));
+            input.addEventListener('blur', () => { if (CursorBlink._el === this.term.element) CursorBlink.stop(); });
+        }
+    }
 
-        // Handle resize. The PTY only learns about a new size here — if the socket is not
-        // open the resize is SILENTLY LOST and xterm and the PTY disagree until the next
-        // one, which is exactly the "broken columns" shape. Log both outcomes.
-        this.term.onResize(({ cols, rows }) => {
-            const open = !!(this.ws && this.ws.readyState === WebSocket.OPEN);
-            if (open) this.ws.send(JSON.stringify({ type: 'resize', cols, rows }));
-            if (typeof UiLog !== 'undefined') {
-                UiLog.push(open ? 'resize.sent' : 'resize.dropped', {
-                    session: this.sessionId, cols, rows,
-                    ws: this.ws ? this.ws.readyState : -1,
-                });
+    /** On screen or not (App.switchToTerminal, window minimized). */
+    setVisible(visible) {
+        if (visible) this._openTerm();
+        this._visible = visible;
+        this.syncView();
+    }
+
+    /** Seconds between two deliveries of this tab's output (ws_server.Pace). As it comes only
+     * where somebody is looking: each frame drawn costs the browser ~7 ms of CPU, whatever
+     * changed in it. Off screen nothing is drawn, and output matters only to a tab whose
+     * status is read from it. Switching to a tab brings what it has at once. */
+    get _pace() {
+        if (!this._visible) return this._outputDrivesStatus ? 1 : 5;
+        return document.hasFocus() ? 0 : 0.2;
+    }
+
+    /** Tell the backend, when it changed. */
+    syncView(force = false) {
+        const view = JSON.stringify({ type: 'view', visible: this._visible, every: this._pace });
+        if ((view === this._sentView && !force) || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+        this._sentView = view;
+        this.ws.send(view);
+    }
+
+    /** The PTY only learns about a new size here. If the socket is not open the size waits for
+     * it (_connectWs onopen): it used to be lost, leaving xterm and the PTY in disagreement until
+     * the next resize — the "broken columns" shape. Both outcomes are logged. */
+    _sendSize() {
+        const { cols, rows } = this.term;
+        const open = !!(this.ws && this.ws.readyState === WebSocket.OPEN);
+        if (open) {
+            if (this._ptySize && this._ptySize.cols === cols && this._ptySize.rows === rows) return;
+            this.ws.send(JSON.stringify({ type: 'resize', cols, rows }));
+            this._ptySize = { cols, rows };
+        }
+        if (typeof UiLog !== 'undefined') {
+            UiLog.push(open ? 'resize.sent' : 'resize.waits', {
+                session: this.sessionId, cols, rows,
+                ws: this.ws ? this.ws.readyState : -1,
+            });
+        }
+    }
+
+    _armRxLog() {
+        if (this._rxTimer) return;
+        this._rxTimer = setTimeout(() => {
+            this._rxTimer = null;
+            const rx = this._rxStats;
+            // Off screen only a stall is worth a line: the backend logs what it sent either way.
+            if (typeof UiLog !== 'undefined' && (this._visible || rx.pending)) {
+                UiLog.push('ws.rx', { session: this.sessionId, chunks: rx.chunks, chars: rx.chars, parsed: rx.parsed, pending: rx.pending });
             }
-        });
+            rx.chunks = 0; rx.chars = 0; rx.parsed = 0;
+            if (rx.pending) this._armRxLog();
+        }, 5000);
+    }
+
+    /** Does output change `status`? Not once hooks or the mod report the state (see status). */
+    get _outputDrivesStatus() {
+        if (this.suspended) return false;
+        return !this.backendState || (this.backendState === 'waiting' && this.modState !== 'alive');
+    }
+
+    /** Output arrived in a tab whose status is read from its output: tell the app it is working,
+     * and again once it has been quiet for OUTPUT_IDLE_MS. */
+    _watchIdle() {
+        if (this._idleTimer || !this._outputDrivesStatus) return;
+        const notify = () => { if (window.app && window.app.onTabStatus) window.app.onTabStatus(); };
+        const check = () => {
+            const left = this.lastOutputTime + OUTPUT_IDLE_MS - Date.now();
+            if (left > 0) { this._idleTimer = setTimeout(check, left + 20); return; }
+            this._idleTimer = null;
+            notify();
+        };
+        this._idleTimer = setTimeout(check, OUTPUT_IDLE_MS + 20);
+        notify();
     }
 
     get bracketedPasteModeEnabled() {
@@ -362,7 +495,9 @@ class TerminalInstance {
                 session_id: this.sessionId,
                 capability: this.wsCapability,
             }));
-            if (window.app) window.app.refreshStatus();
+            this.syncView(true);
+            this._sendSize();
+            if (window.app) window.app.onTabStatus();
         };
 
         socket.onmessage = (event) => {
@@ -372,9 +507,11 @@ class TerminalInstance {
             rx.chunks += 1;
             rx.chars += event.data.length || 0;
             rx.pending += 1;
+            this._armRxLog();
             this.term.write(event.data, () => { rx.pending -= 1; rx.parsed += 1; });
             this._appendRecent(event.data);
             this._cachedIdleStale = true;
+            this._watchIdle();
 
             // Follow only when explicitly in follow mode. No threshold heuristics.
             if (this.autoFollow) {
@@ -402,7 +539,7 @@ class TerminalInstance {
                 this.term.write('\r\n\x1b[90m--- Terminal desconectado; reconectando... ---\x1b[0m\r\n');
                 this._scheduleReconnect();
             }
-            if (window.app) window.app.refreshStatus();
+            if (window.app) window.app.onTabStatus();
         };
 
         socket.onerror = () => {
@@ -425,8 +562,8 @@ class TerminalInstance {
      * For claude with hooks, backendState is authoritative the moment it exists.
      * Otherwise (opencode/codex, or claude before the first hook event) we fall
      * back to the output-text heuristic with a 3s debounce.
-     * Sound on transitions is handled in App.refreshStatus, not here — this getter
-     * is read multiple times per poll and must stay side-effect free.
+     * Sound on transitions is handled in App._applyTerminals, not here — this getter
+     * is read many times per render and must stay side-effect free.
      */
     get status() {
         if (this.suspended) return 'suspended';
@@ -444,12 +581,12 @@ class TerminalInstance {
             // before the next hook fires and would stay stuck purple. Fresh
             // output after the hook ts means it's actually working again.
             if (this.backendState === 'waiting' && this.backendStateTs &&
-                this.lastOutputTime > this.backendStateTs + 500 && idleMs < 3000) {
+                this.lastOutputTime > this.backendStateTs + 500 && idleMs < OUTPUT_IDLE_MS) {
                 return 'running';
             }
             return this.backendState;
         }
-        if (idleMs < 3000) return 'running';
+        if (idleMs < OUTPUT_IDLE_MS) return 'running';
         return this._classifyIdleStatus();
     }
 
@@ -504,7 +641,10 @@ class TerminalInstance {
     }
 
     _updateScrollBtn() {
-        this._scrollBtn.style.display = this.autoFollow ? 'none' : 'block';
+        const shown = !this.autoFollow;
+        if (!this._scrollBtn || shown === !!this._scrollBtnShown) return;   // called per output chunk
+        this._scrollBtnShown = shown;
+        this._scrollBtn.style.display = shown ? 'block' : 'none';
     }
 
     /**
@@ -533,6 +673,7 @@ class TerminalInstance {
      * asks. Logged only when the geometry CHANGES or looks suspicious — a line per
      * ResizeObserver callback would be noise, and the IPC would cause its own jank. */
     fit() {
+        if (!this._opened) return;
         const before = { cols: this.term.cols, rows: this.term.rows };
         let failed = '';
         try {
@@ -630,7 +771,9 @@ class TerminalInstance {
 
     dispose() {
         this._disposed = true;
-        clearInterval(this._rxTimer);
+        clearTimeout(this._rxTimer);
+        clearTimeout(this._idleTimer);
+        if (CursorBlink._el === this.term.element) CursorBlink.stop();
         this._reconnectController.cancel();
         this._wsGeneration += 1;
         clearTimeout(this._userScrollTimer);

@@ -3,7 +3,10 @@
  *
  * Mesmo contrato do TerminalInstance pro App (status, backendState, sendComposerText,
  * dispose...), mas o websocket traz eventos JSON de terminal/sdk_session.py em vez de bytes
- * de terminal. O xterm do pai continua existindo, escondido, só pra quem ainda lê .term.
+ * de terminal, e não existe xterm (_createTerm).
+ *
+ * Só a aba na tela desenha. Uma que nunca apareceu não pede nem o histórico; uma que saiu da
+ * tela guarda os eventos e desenha todos de uma vez quando volta (_hold, setVisible).
  */
 
 const SDK_STYLE = `
@@ -13,7 +16,7 @@ const SDK_STYLE = `
 .sdk-bar .sdk-asking { color:var(--status-tooluse); }
 .sdk-bar button { background:none; border:1px solid var(--border-dim); color:var(--text-secondary); font:inherit; padding:1px 8px; cursor:pointer; }
 .sdk-bar button:hover { border-color:var(--danger); color:var(--danger); }
-.sdk-log { flex:1; overflow-y:auto; padding:10px 14px 30px; }
+.sdk-log { flex:1; overflow-y:auto; padding:10px 14px 30px; background:var(--bg-primary); contain:strict; } /* o que muda no log não refaz layout nem pintura da aba em volta; com o fundo opaco a rolagem fica no compositor */
 .sdk-msg { margin:8px 0; white-space:pre-wrap; word-break:break-word; line-height:1.45; }
 .sdk-user { border-left:2px solid var(--text-secondary); padding:4px 10px; color:var(--text-secondary); background:var(--bg-tertiary); }
 .sdk-steer { display:block; font-size:11px; opacity:.7; margin-top:2px; }
@@ -37,9 +40,7 @@ const SDK_STYLE = `
 .sdk-meta { color:var(--text-dim); font-size:11px; margin:2px 0 10px; }
 .sdk-err { color:var(--danger); }
 .sdk-img { color:var(--text-dim); font-size:11px; margin-left:6px; }
-.sdk-live { opacity:.9; }
-.sdk-live::after { content:'▍'; color:var(--status-active); animation:sdkBlink 1s steps(2) infinite; }
-@keyframes sdkBlink { 50% { opacity:0; } }
+.sdk-live::after { content:'▍'; color:var(--status-active); }
 .sdk-tgroup { margin:4px 0; }
 .sdk-tgroup > summary { cursor:pointer; color:var(--text-dim); font-size:12px; list-style:none; padding:2px 0; }
 .sdk-tgroup > summary::before { content:'▸ '; }
@@ -139,22 +140,111 @@ function sdkMarkdown(text) {
 // effort só entra no connect, então o processo é solto e o próximo prompt retoma com ele
 const SDK_SELECTS = '<select data-k="model" title="Modelo desta aba (troca na hora)"><option value="">modelo padrão</option><option value="fable">fable</option><option value="opus">opus</option><option value="sonnet">sonnet</option><option value="haiku">haiku</option></select><select data-k="permission_mode" title="Modo de permissão desta aba (troca na hora)"><option value="">modo padrão</option><option value="default">pedir</option><option value="acceptEdits">aceitar edições</option><option value="plan">plano</option><option value="auto">auto</option><option value="bypassPermissions">sem pedir</option></select><select data-k="effort" title="Raciocínio (effort): vale a partir do próximo prompt"><option value="">effort padrão</option><option value="low">low</option><option value="medium">medium</option><option value="high">high</option><option value="xhigh">xhigh</option><option value="max">max</option></select><select data-k="steer" title="Mensagem mandada com o turno rodando (o Hermes sempre espera na fila)"><option value="steer">steer: entra no turno</option><option value="now">now: corta o turno</option><option value="later">later: fila</option></select>';
 
+/** Até onde o texto que está chegando já não muda: o fim da última linha fora de um bloco de
+ *  código. sdkMarkdown(antes) + sdkMarkdown(depois) === sdkMarkdown(tudo) nesse ponto, porque o
+ *  código inline e o negrito não atravessam linha. */
+function sdkStableEnd(text) {
+    const fence = '`'.repeat(3);
+    let end = text.lastIndexOf('\n') + 1;
+    while (end > 0) {
+        let fences = 0;
+        for (let i = text.indexOf(fence); i >= 0 && i < end; i = text.indexOf(fence, i + 3)) fences++;
+        if (fences % 2 === 0) return end;
+        // dentro de um bloco aberto: tenta antes de onde ele começou
+        end = text.lastIndexOf('\n', text.lastIndexOf(fence, end - 1)) + 1;
+    }
+    return 0;
+}
+
+const SDK_HELD_MAX = 2000;   // eventos guardados de uma aba fora da tela; mais que isso, snapshot novo
+
 class SdkTerminalInstance extends TerminalInstance {
+    /** Não há terminal: o que o App pergunta ao `.term` (tamanho, rolagem) responde daqui. */
+    _createTerm(opts) {
+        const nothing = () => {};
+        return {
+            cols: opts.cols || 120, rows: opts.rows || 30, element: null, modes: {},
+            buffer: { active: { viewportY: 0, baseY: 0 } },
+            write: nothing, reset: nothing, refresh: nothing, focus: nothing, scrollToLine: nothing,
+            scrollToBottom: nothing, dispose: nothing, hasSelection: () => false, getSelection: () => '',
+        };
+    }
+
+    _openTerm() { this._opened = false; }
+
+    get _outputDrivesStatus() { return false; }
+
     _connectWs(wsPort) {
         super._connectWs(wsPort);
         const socket = this.ws;
         const parentOpen = socket.onopen;
         socket.onopen = (ev) => {
             parentOpen(ev);   // manda o handshake primeiro
-            if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'sdk.hello' }));
+            this._needsSnapshot = true;
+            this._held = [];
+            if (this._visible) this._askSnapshot();
         };
         socket.onmessage = (event) => {
             if (this._disposed || socket !== this.ws) return;
             this.lastOutputTime = Date.now();
-            let ev = null;
-            try { ev = JSON.parse(event.data); } catch (e) { return; }
-            this._sdkEvent(ev);
+            let got = null;
+            try { got = JSON.parse(event.data); } catch (e) { return; }
+            const events = Array.isArray(got) ? got : [got];   // SdkSession.read_batch
+            if (this._visible) this._apply(events);
+            else events.forEach((ev) => this._hold(ev));
         };
+    }
+
+    _askSnapshot() {
+        if (this._send({ type: 'sdk.hello' })) this._needsSnapshot = false;
+    }
+
+    setVisible(visible) {
+        const was = this._visible;
+        super.setVisible(visible);
+        if (visible === was) return;
+        if (!visible) { if (this._sdk) this._ensureTick(); return; }
+        if (this._needsSnapshot) this._askSnapshot();
+        const held = this._held || [];
+        this._held = [];
+        this._apply(held);
+        this._renderCache();
+    }
+
+    /** Evento de uma aba fora da tela: fica guardado, na ordem, até ela aparecer. */
+    _hold(ev) {
+        if (ev.ts && (ev.t === 'user' || ev.t === 'result')) this._stampTime(ev.ts);   // o timer de cache na barra
+        if (this._needsSnapshot) return;   // o snapshot pedido ao aparecer traz tudo
+        const held = this._held;
+        const last = held[held.length - 1];
+        if (ev.t === 'snapshot') { this._held = [ev]; return; }
+        if (last && last.t === 'delta') {
+            if (ev.t === 'delta') { last.text = (last.text || '') + (ev.text || ''); return; }
+            if (ev.t === 'text' && !ev.parent) held.pop();   // o texto inteiro substitui os pedaços
+        }
+        held.push(ev);
+        if (held.length > SDK_HELD_MAX) { this._held = []; this._needsSnapshot = true; }
+    }
+
+    /** Aplica os eventos e só depois mede a tela, uma vez. */
+    _apply(events) {
+        if (!events.length) return;
+        const v = this._view();
+        for (const ev of events) this._handle(ev);
+        v.dirtyGroups.forEach((g) => this._drawGroup(g));
+        v.dirtyGroups.clear();
+        if (v.barDirty) { v.barDirty = false; this._drawBar(); }
+    }
+
+    /** O App chama de tempos em tempos na aba da tela. */
+    updateLabels() { this._renderCache(); }
+
+    /** O usuário começou a escrever pra esta aba: o backend conecta agora, não no Enter
+     *  (SdkSession._warm). Sem token: conectar não manda mensagem. */
+    warm() {
+        const now = Date.now();
+        if (now - (this._warmedAt || 0) < 60000) return;
+        if (this._send({ type: 'sdk.warm' })) this._warmedAt = now;
     }
 
     _view() {
@@ -165,8 +255,6 @@ class SdkTerminalInstance extends TerminalInstance {
             st.textContent = SDK_STYLE;
             document.head.appendChild(st);
         }
-        if (this.term && this.term.element) this.term.element.style.display = 'none';
-        if (this._scrollBtn) this._scrollBtn.style.display = 'none';
         const root = document.createElement('div');
         root.className = 'sdk-view';
         root.innerHTML = '<div class="sdk-bar"><span class="sdk-state">SDK</span><span class="sdk-agentchip" hidden title="Agents vivos"><span class="sdk-agentn"></span></span><span class="sdk-info"></span><span class="sdk-ctx" title="Contexto usado"></span><span class="sdk-cache"></span>' + SDK_SELECTS + '<button type="button" class="sdk-stop" title="Interromper o turno">■ parar</button></div><div class="sdk-log"></div>';
@@ -188,7 +276,8 @@ class SdkTerminalInstance extends TerminalInstance {
             },
             live: null,          // bolha do texto chegando (deltas)
             liveText: '',
-            liveRaf: 0,
+            liveTail: null,      // o pedaço dela que ainda muda; antes dele, liveDone caracteres prontos
+            liveDone: 0,
             group: null,         // grupo de tools seguidas aberto
             tools: new Map(),
             perms: new Map(),
@@ -197,6 +286,11 @@ class SdkTerminalInstance extends TerminalInstance {
             turnStart: null,     // ms; zera no result
             think: 0,
             tick: 0,
+            dirtyGroups: new Set(),   // redesenhados uma vez no fim do _apply
+            barDirty: false,
+            raf: 0,              // _drawSoon
+            wantBottom: false,
+            top: 0,              // última posição de rolagem vista
         };
         sdk.chip.addEventListener('click', (e) => { e.stopPropagation(); this._toggleAgentList(); });
         root.addEventListener('click', (e) => { if (!e.target.closest('.sdk-agentchip')) this._closeAgentList(); });
@@ -218,13 +312,15 @@ class SdkTerminalInstance extends TerminalInstance {
         const log = sdk.log;
         log.addEventListener('scroll', () => {
             if (log.clientHeight === 0) return;   // aba escondida: não decide nada
-            sdk.stick = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
+            const gap = log.scrollHeight - log.scrollTop - log.clientHeight;
+            if (gap < 80) sdk.stick = true;
+            else if (log.scrollTop < sdk.top - 1) sdk.stick = false;   // subiu: foi o leitor
+            sdk.top = log.scrollTop;   // parado com mais texto embaixo: a rolagem está a caminho
         });
         if (typeof ResizeObserver !== 'undefined') {
             new ResizeObserver(() => { if (sdk.stick) this._toBottom(); }).observe(log);
         }
         this._sdk = sdk;
-        this._cacheTimer = setInterval(() => this._renderCache(), 30000);
         return sdk;
     }
 
@@ -234,10 +330,22 @@ class SdkTerminalInstance extends TerminalInstance {
         return true;
     }
 
-    _toBottom() {
+    /** O texto ao vivo e a rolagem saem no mesmo quadro, uma vez: medir a altura a cada evento
+     *  refazia o layout do log inteiro, e rolar no quadro seguinte desenhava tudo duas vezes. */
+    _drawSoon() {
         const v = this._view();
-        v.log.scrollTop = v.log.scrollHeight;
-        requestAnimationFrame(() => { if (v.stick) v.log.scrollTop = v.log.scrollHeight; });
+        if (v.raf) return;
+        v.raf = requestAnimationFrame(() => {
+            v.raf = 0;
+            if (v.live) this._renderLive();
+            if (v.wantBottom && v.stick) v.log.scrollTop = v.log.scrollHeight;
+            v.wantBottom = false;
+        });
+    }
+
+    _toBottom() {
+        this._view().wantBottom = true;
+        this._drawSoon();
     }
 
     _append(el, parent) {
@@ -272,19 +380,24 @@ class SdkTerminalInstance extends TerminalInstance {
     /** Um timer de 1s só enquanto há turno ou agent rodando. */
     _ensureTick() {
         const v = this._view();
-        const need = v.busy || this._runningAgents().length > 0;
+        const need = this._visible && (v.busy || this._runningAgents().length > 0);
         if (need && !v.tick) v.tick = setInterval(() => this._tick(), 1000);
         else if (!need && v.tick) { clearInterval(v.tick); v.tick = 0; }
     }
 
     _tick() {
         if (this._disposed) { clearInterval(this._view().tick); return; }
-        this._renderBar();
+        this._drawBar();
         this._runningAgents().forEach((r) => this._renderAgent(r));
         this._ensureTick();
     }
 
+    /** Pede o redesenho da barra: sai no fim do _apply, uma vez pra todos os eventos do lote. */
     _renderBar() {
+        this._view().barDirty = true;
+    }
+
+    _drawBar() {
         const v = this._view();
         const asking = [...v.perms.values()].some((p) => !p.done);
         const question = [...v.perms.values()].some((p) => !p.done && p.el.classList.contains('sdk-q'));
@@ -401,7 +514,10 @@ class SdkTerminalInstance extends TerminalInstance {
     }
 
     _renderGroup(g) {
-        if (!g) return;
+        if (g) this._view().dirtyGroups.add(g);
+    }
+
+    _drawGroup(g) {
         const counts = new Map();
         let running = 0, errors = 0;
         g.cards.forEach((c) => {
@@ -423,18 +539,30 @@ class SdkTerminalInstance extends TerminalInstance {
         if (g.cards.length >= 3) g.el.open = false;
     }
 
+    /** Só o fim do texto ainda muda: o que já fechou linha é desenhado uma vez e fica. Refazer
+     *  a bolha inteira a cada quadro custava mais quanto maior a resposta. */
     _renderLive() {
         const v = this._view();
-        v.liveRaf = 0;
-        if (!v.live) return;
-        v.live.innerHTML = sdkMarkdown(v.liveText);
-        if (v.stick) this._toBottom();
+        if (!v.liveTail) {
+            v.liveTail = document.createElement('span');
+            v.live.appendChild(v.liveTail);
+        }
+        const rest = v.liveText.slice(v.liveDone);
+        const end = sdkStableEnd(rest);
+        if (end) {
+            v.liveTail.insertAdjacentHTML('beforebegin', sdkMarkdown(rest.slice(0, end)));
+            v.liveDone += end;
+        }
+        v.liveTail.innerHTML = sdkMarkdown(rest.slice(end));
+        v.wantBottom = true;
     }
 
     _dropLive() {
         const v = this._view();
         if (v.live) v.live.remove();
         v.live = null;
+        v.liveTail = null;
+        v.liveDone = 0;
         v.liveText = '';
     }
 
@@ -451,16 +579,21 @@ class SdkTerminalInstance extends TerminalInstance {
         v.cache.className = 'sdk-cache' + (min <= 10 ? ' low' : '');
     }
 
-    _stamp(ts) {
-        if (!ts) return;
+    _stampTime(ts) {
         const ms = ts * 1000;
         if (!this.lastUserMessageTime || ms > this.lastUserMessageTime) this.lastUserMessageTime = ms;
+    }
+
+    _stamp(ts) {
+        if (!ts) return;
+        this._stampTime(ts);
         this._renderCache();
     }
 
-    /** O estado no backend já foi escrito antes do evento: puxa agora em vez de esperar o poll. */
+    /** O estado no backend já foi escrito antes do evento. Com o push ele chega sozinho; sem, puxa
+     *  agora em vez de esperar o poll. */
     _kickStatus() {
-        if (this._kickT) return;
+        if (this._kickT || (window.app && window.app.push && window.app.push.up)) return;
         this._kickT = setTimeout(() => { this._kickT = 0; if (window.app) window.app.refreshStatus(); }, 50);
     }
 
@@ -509,7 +642,10 @@ class SdkTerminalInstance extends TerminalInstance {
         this._renderBar();
     }
 
-    _sdkEvent(ev) {
+    _sdkEvent(ev) { this._apply([ev]); }
+
+    /** Um evento, dentro de um _apply. */
+    _handle(ev) {
         const v = this._view();
         switch (ev.t) {
         case 'commands':
@@ -524,9 +660,9 @@ class SdkTerminalInstance extends TerminalInstance {
             v.agents.clear();
             v.perms.clear();
             v.group = null;
-            v.live = null;
-            v.liveText = '';
-            (ev.events || []).forEach((e) => this._sdkEvent(e));
+            v.dirtyGroups.clear();
+            this._dropLive();
+            (ev.events || []).forEach((e) => this._handle(e));
             (ev.agents || []).forEach((a) => this._agentEvent(a));
             this._setBusy(!!ev.busy, ev.bg || 0);
             v.stick = true;
@@ -582,7 +718,7 @@ class SdkTerminalInstance extends TerminalInstance {
                 this._append(v.live);
             }
             v.liveText += ev.text || '';
-            if (!v.liveRaf) v.liveRaf = requestAnimationFrame(() => this._renderLive());
+            this._drawSoon();
             break;
         case 'text': {
             if (!ev.parent) this._dropLive();
@@ -762,7 +898,6 @@ class SdkTerminalInstance extends TerminalInstance {
     }
 
     dispose() {
-        clearInterval(this._cacheTimer);
         if (this._sdk) clearInterval(this._sdk.tick);
         clearTimeout(this._kickT);
         super.dispose();

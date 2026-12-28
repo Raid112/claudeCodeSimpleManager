@@ -36,6 +36,7 @@ from terminal.agent_contracts import (
     validate_feedback,
     validate_proposal,
 )
+from terminal.files import file_sig
 from terminal.hook_state import get_data_dir
 
 
@@ -69,14 +70,20 @@ class AuditStorageError(DecisionError):
 _PROCESS_LOCK = globals().get("_PROCESS_LOCK") or threading.RLock()  # kept across a soft reload
 
 
+_SECURED_ROOTS: set[str] = set()
+
+
 def _root() -> Path:
     configured = os.environ.get("CLAUDEMANAGER_AGENT_DECISIONS_DIR")
     root = Path(configured) if configured else get_data_dir() / "agent-decisions"
+    if str(root) in _SECURED_ROOTS and root.is_dir():
+        return root
     try:
         root.mkdir(parents=True, exist_ok=True)
         os.chmod(root, 0o700)
     except OSError as exc:
         raise AuditStorageError(f"cannot secure decision journal: {exc}") from exc
+    _SECURED_ROOTS.add(str(root))
     return root
 
 
@@ -175,6 +182,42 @@ def verify_audit_chain() -> bool:
     return True
 
 
+# Reads that only look (the approval panel's poll, the gateway's emergency-stop check, the wake
+# publisher) reuse the last verified chain while the journal files are the same ones: same names,
+# file ids, sizes and timestamps. Any other journal, a tampered one included, is read and verified
+# from scratch. Everything that writes, and verify_audit_chain(), always re-reads: a write must
+# never extend a chain this process only remembers.
+_VERIFIED: tuple | None = None   # (signature, events)
+_STATES: tuple | None = None     # (those events, states by decision id)
+
+
+def journal_sig() -> tuple:
+    """Changes whenever a journal file is appended, replaced, added or removed."""
+    return tuple((str(path), file_sig(path)) for path in _event_files())
+
+
+def _verified_events() -> list[dict]:
+    """The verified chain, shared: callers copy whatever they hand out."""
+    global _VERIFIED
+    cached = _VERIFIED
+    if cached is not None and cached[0] == journal_sig():
+        return cached[1]
+    with _PROCESS_LOCK, _FileLock():
+        sig = journal_sig()   # under the lock, before the read: nobody appends in between
+        events = _read_events_unlocked()
+        _VERIFIED = (sig, events)
+    return events
+
+
+def _verified_states() -> dict[str, dict]:
+    """States by decision id of the verified chain, shared like it."""
+    global _STATES
+    events, cached = _verified_events(), _STATES
+    if cached is None or cached[0] is not events:
+        cached = _STATES = (events, _states_from_events(events))
+    return cached[1]
+
+
 def read_audit_events() -> list[dict]:
     """Public, read-only view of the full audit chain, every event kind.
 
@@ -188,8 +231,7 @@ def read_audit_events() -> list[dict]:
     (``_read_events_unlocked``) as every other read in this module -- a
     corrupt or tampered journal still raises ``AuditIntegrityError`` here.
     """
-    with _PROCESS_LOCK, _FileLock():
-        return copy.deepcopy(_read_events_unlocked())
+    return copy.deepcopy(_verified_events())
 
 
 def _append_event_unlocked(kind: str, payload: dict, *, actor: str = "claudemanager",
@@ -288,8 +330,7 @@ def _control_state_unlocked(events: list[dict] | None = None) -> dict:
 
 
 def control_state() -> dict:
-    with _PROCESS_LOCK, _FileLock():
-        return _control_state_unlocked()
+    return _control_state_unlocked(_verified_events())
 
 
 def is_emergency_stopped() -> bool:
@@ -327,18 +368,25 @@ def _get_unlocked(decision_id: str) -> dict | None:
     return copy.deepcopy(state) if state else None
 
 
+def _projected_status(state: dict) -> str:
+    """The status as of now: an open decision past its expiry reads as expired."""
+    status = state.get("status")
+    if status in {STATUS_AWAITING_APPROVAL, STATUS_APPROVED}:
+        try:
+            expires_at = datetime.fromisoformat(
+                str(state.get("expires_at", "")).replace("Z", "+00:00")
+            ).astimezone(timezone.utc)
+            if expires_at <= datetime.now(timezone.utc):
+                return STATUS_EXPIRED
+        except (TypeError, ValueError):
+            return STATUS_UNKNOWN
+    return status
+
+
 def _project_status(state: dict) -> dict:
     """Project time-sensitive lifecycle state without mutating the journal."""
     projected = copy.deepcopy(state)
-    if projected.get("status") in {STATUS_AWAITING_APPROVAL, STATUS_APPROVED}:
-        try:
-            expires_at = datetime.fromisoformat(
-                str(projected.get("expires_at", "")).replace("Z", "+00:00")
-            ).astimezone(timezone.utc)
-            if expires_at <= datetime.now(timezone.utc):
-                projected["status"] = STATUS_EXPIRED
-        except (TypeError, ValueError):
-            projected["status"] = STATUS_UNKNOWN
+    projected["status"] = _projected_status(state)
     return projected
 
 
@@ -386,9 +434,8 @@ def create_proposal(proposal: dict) -> dict:
 
 
 def get_decision(decision_id: str) -> dict | None:
-    with _PROCESS_LOCK, _FileLock():
-        state = _get_unlocked(decision_id)
-        return _project_status(state) if state else None
+    state = _verified_states().get(decision_id)
+    return _project_status(state) if state else None
 
 
 def list_pending_decisions() -> list[dict]:
@@ -403,25 +450,25 @@ def list_pending_decisions() -> list[dict]:
       states (already dispatched, outcome known-or-honestly-unknown); ACCEPTED/
       DISPATCHED or an absent execution are not terminal and stay pending.
     """
-    with _PROCESS_LOCK, _FileLock():
-        states = _all_states_unlocked()
-        awaiting_approval = {
-            STATUS_AWAITING_APPROVAL, STATUS_REPLAN_REQUESTED, STATUS_NEEDS_CLARIFICATION
-        }
-        terminal_execution_states = {EXECUTION_SENT, EXECUTION_UNKNOWN}
-        result = []
-        for state in states.values():
-            projected = _project_status(state)
-            status = projected["status"]
-            if status in awaiting_approval:
-                projected["pending_reason"] = "awaiting_approval"
-                result.append(projected)
-            elif status == STATUS_APPROVED:
-                execution = projected.get("execution")
-                if not execution or execution.get("state") not in terminal_execution_states:
-                    projected["pending_reason"] = "awaiting_dispatch"
-                    result.append(projected)
-        return result
+    awaiting_approval = {
+        STATUS_AWAITING_APPROVAL, STATUS_REPLAN_REQUESTED, STATUS_NEEDS_CLARIFICATION
+    }
+    terminal_execution_states = {EXECUTION_SENT, EXECUTION_UNKNOWN}
+    result = []
+    for state in _verified_states().values():
+        status = _projected_status(state)
+        if status in awaiting_approval:
+            reason = "awaiting_approval"
+        elif status == STATUS_APPROVED and (state.get("execution") or {}).get("state") \
+                not in terminal_execution_states:
+            reason = "awaiting_dispatch"
+        else:
+            continue
+        # Copied only here: the journal keeps every decision ever made, the panel shows a few.
+        projected = _project_status(state)
+        projected["pending_reason"] = reason
+        result.append(projected)
+    return result
 
 
 def record_automatic_action(action_type: str, request_id: str, payload: dict) -> dict:

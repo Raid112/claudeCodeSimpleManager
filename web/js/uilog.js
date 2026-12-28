@@ -9,7 +9,7 @@
  * here with the fields that tell them apart — a console.log would be gone by the time
  * anyone looked, and DevTools no longer opens on launch.
  *
- * Batched (2s or 50 events) through Bridge.ui_log into
+ * Batched (2s or 50 events) through the push socket, or Bridge.ui_log while it is down, into
  * %LOCALAPPDATA%\ClaudeManager\logs\ui-YYYY-MM-DD.jsonl. Batching is not cosmetic: one IPC
  * per fit() would itself cause the jank being measured. Every call is fire-and-forget;
  * logging must never break the app it is observing.
@@ -22,6 +22,7 @@ const UiLog = (function () {
     let buffer = [];
     let timer = null;
     let flushing = false;
+    let socket = null;        // (batch) => taken? (PushClient.log)
 
     function push(event, fields) {
         const rec = { event, src: 'ui', ts: Date.now() / 1000 };
@@ -35,6 +36,7 @@ const UiLog = (function () {
     async function flush() {
         if (timer) { clearTimeout(timer); timer = null; }
         if (flushing || !buffer.length) return;
+        if (socket && socket(buffer)) { buffer = []; return; }
         const api = window.pywebview && window.pywebview.api;
         // Before the bridge is ready, keep buffering — boot is exactly when the first
         // fit()s happen, and those are the ones worth having.
@@ -56,7 +58,8 @@ const UiLog = (function () {
 
     // Guard: the module is also loadable outside a browser (tests); without a window
     // there is nothing to listen to and push() alone still works.
-    if (typeof window === 'undefined') return { push, flush };
+    const useSocket = (send) => { socket = send; };
+    if (typeof window === 'undefined') return { push, flush, useSocket };
 
     window.addEventListener('error', (e) => {
         push('js.error', {
@@ -87,7 +90,7 @@ const UiLog = (function () {
     window.addEventListener('focus', () => push('window.focus', {}));
     window.addEventListener('blur', () => push('window.blur', {}));
 
-    return { push, flush };
+    return { push, flush, useSocket };
 })();
 
 if (typeof module !== 'undefined' && module.exports) module.exports = { UiLog };

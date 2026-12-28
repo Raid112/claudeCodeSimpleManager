@@ -15,7 +15,7 @@ import secrets
 import threading
 import time
 from pathlib import Path
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from urllib.parse import parse_qs, urlsplit
 
 from terminal.agent_contracts import (
@@ -24,6 +24,7 @@ from terminal.agent_contracts import (
     ACTION_CREATE_WORK_ITEM,
 )
 from terminal.input_protocol import InputProtocolError
+from terminal.quiet_server import QuietHTTPServer
 from terminal.agent_decisions import AuthorizationError, ConflictError
 from terminal import agent_decisions, hermes_events
 from terminal.agent_sources import SourcePoller
@@ -91,7 +92,7 @@ class AgentGateway:
         self._hermes_token = hermes_token
         self._operator_token = operator_token
         self._revoked_hermes_tokens: set[str] = set()
-        self._server: ThreadingHTTPServer | None = None
+        self._server: QuietHTTPServer | None = None
         self._thread: threading.Thread | None = None
         self._emergency_stopped = False
         # request_id -> {"lock": RLock, "refcount": int}. Refcounted so eviction
@@ -176,8 +177,7 @@ class AgentGateway:
                 gateway._dispatch(self, "DELETE")
 
         try:
-            self._server = ThreadingHTTPServer((self.host, self.port), Handler)
-            self._server.daemon_threads = True
+            self._server = QuietHTTPServer((self.host, self.port), Handler)
             self._thread = threading.Thread(target=self._server.serve_forever,
                                             name="claudemanager-agent-gateway", daemon=True)
             self._thread.start()

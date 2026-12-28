@@ -76,6 +76,7 @@ class Host:
         self.gateway = None
         self.publisher = None
         self.publisher_note = "not started"
+        self.events_watched = False   # event_logged() will be called (main.py)
         self.bridge = None
         self._lock = threading.Lock()
         self._baseline = _watched()
@@ -94,6 +95,7 @@ class Host:
             self.gateway = None
         try:
             self.publisher, self.publisher_note = services.start_publisher(self.load_config)
+            self._tell_publisher()
             print(f"Hermes event publisher: {self.publisher_note}")
         except Exception as exc:
             print(f"Hermes event publisher unavailable: {exc}")
@@ -104,6 +106,15 @@ class Host:
                 print(f"Task tools: {note}")
         except Exception as exc:
             print(f"Task tools unavailable: {exc}")
+
+    def _tell_publisher(self) -> None:
+        if self.publisher is not None:
+            self.publisher.told = self.events_watched
+
+    def event_logged(self) -> None:
+        publisher = self.publisher
+        if publisher is not None:
+            publisher.event_logged()
 
     def stop_services(self) -> None:
         for svc in (self.gateway, self.publisher):
@@ -219,6 +230,7 @@ class Host:
                     pass
         try:
             self.publisher, self.publisher_note = services.start_publisher(self.load_config, previous=old_publisher)
+            self._tell_publisher()
             out["restarted"].append(f"publisher ({self.publisher_note})")
         except Exception as exc:
             out["errors"].append(f"publisher: {exc.__class__.__name__}: {exc}")

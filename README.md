@@ -43,19 +43,25 @@ Run `create_shortcut.vbs` to create a desktop shortcut with the app icon. You ca
 ## Architecture
 
 ```
-User input → xterm.js → WebSocket → pywinpty → Claude CLI → pywinpty → WebSocket → xterm.js
+User input → xterm.js → WebSocket → ConPTY → Claude CLI → ConPTY → WebSocket → xterm.js
+State change → file/event → push socket → only the tab or card that changed
 ```
 
 | Component | Role |
 |---|---|
 | `main.py` | Entry point — creates pywebview window + starts WebSocket server |
 | `api/bridge.py` | Python↔JS bridge — manages groups, terminals, config |
-| `terminal/pty_manager.py` | Spawns and manages pywinpty PTY sessions |
+| `terminal/pty_manager.py` | Spawns and manages PTY sessions |
+| `terminal/conpty.py` | Pseudoconsole reader over the `conpty.dll` shipped with pywinpty |
+| `terminal/push.py` | Change notifications (what replaced polling) |
+| `terminal/priority.py` | CPU priority for the tab on screen |
 | `terminal/ws_server.py` | Async WebSocket server bridging PTY I/O to the browser |
 | `web/js/app.js` | Main frontend controller |
 | `web/js/terminal.js` | xterm.js wrapper with status detection and audio |
 | `web/js/sidebar.js` | Project group sidebar |
 | `web/js/tabs.js` | Tab bar management |
+| `web/js/push.js` | Page end of the push socket |
+| `web/js/pieces.js` | Redraws only the tabs/cards that changed |
 
 ## Configuration
 
@@ -68,6 +74,19 @@ Project groups are saved in `config.json` (created automatically on first use). 
   ]
 }
 ```
+
+Optional performance switches (restart the app after changing them):
+
+| Key | Effect |
+|---|---|
+| `"pty_backend": "winpty"` | Use pywinpty's own reader instead of `terminal/conpty.py` |
+| `"priority_boost": false` | Leave process priorities alone |
+
+## Performance
+
+Idle, the app is event driven: nothing polls. With 14 idle terminal tabs it went from 84 to 1.5 ms of CPU per second, and
+key-to-echo on a saturated machine from 69 to 1.4 ms (median). Design and contracts: [`Docs/performance.md`](Docs/performance.md);
+measurements, physical floors and how to reproduce: [`Docs/plans/2026-12-22-performance-100x.md`](Docs/plans/2026-12-22-performance-100x.md) (both in Portuguese).
 
 ## Hermes Orchestrator (local MVP)
 
