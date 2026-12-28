@@ -22,6 +22,7 @@ import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
+from terminal.files import ensure_dir, open_append
 from terminal.hook_state import get_data_dir
 
 KEEP_DAYS = 7
@@ -30,9 +31,7 @@ MAX_FIELD_CHARS = 500    # truncate long strings (stack traces) instead of dropp
 
 
 def log_dir() -> Path:
-    d = get_data_dir() / "logs"
-    d.mkdir(parents=True, exist_ok=True)
-    return d
+    return ensure_dir(get_data_dir() / "logs")
 
 
 def _log_path(ts: float) -> Path:
@@ -64,8 +63,7 @@ def append(records: list, src: str = "ui") -> int:
     written = 0
     now = time.time()
     try:
-        path = _log_path(now)
-        with open(path, "a", encoding="utf-8") as stream:
+        with open_append(_log_path(now)) as stream:
             for rec in records[:MAX_RECORDS]:
                 if not isinstance(rec, dict):
                     continue

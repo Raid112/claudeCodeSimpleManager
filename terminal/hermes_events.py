@@ -80,6 +80,8 @@ DEFAULT_HEALTH_URL = "http://127.0.0.1:8644/health"
 # processing -> tool calls -> Stop/Notification hook, for a normal turn.
 HERMES_INITIATED_THRESHOLD_S = 120
 
+# With somebody announcing events (HermesEventsPublisher.told), look anyway this often.
+QUIET_MAX_S = 300.0
 BACKOFF_INITIAL_S = 2.0
 BACKOFF_MAX_S = 60.0
 
@@ -254,6 +256,10 @@ class HermesEventsPublisher:
 
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
+        # True when somebody calls event_logged() (terminal/push.py watches the log): with
+        # nothing logged there is then nothing to look for. False = look every interval.
+        self.told = False
+        self._logged = threading.Event()
 
         self._disabled = False
         self._disabled_reason: str | None = None
@@ -271,6 +277,8 @@ class HermesEventsPublisher:
         self._journal_last_write_ts: dict[str, float] = {}
 
         self._session_links_cache: dict = {}
+        # (event partitions, cursor) as of the last finished scan.
+        self._seen: tuple | None = None
 
     # ---- lifecycle ----
     def start(self) -> None:
@@ -280,8 +288,12 @@ class HermesEventsPublisher:
             target=self._run, name="claudemanager-hermes-events", daemon=True)
         self._thread.start()
 
+    def event_logged(self) -> None:
+        self._logged.set()
+
     def stop(self) -> None:
         self._stop_event.set()
+        self._logged.set()
         if self._thread is not None and self._thread is not threading.current_thread():
             self._thread.join(timeout=2)
 
@@ -291,8 +303,15 @@ class HermesEventsPublisher:
                 self.tick()
             except Exception as exc:
                 self._last_error = f"{exc.__class__.__name__}: {exc}"[:200]
-            sleep_s = self._current_backoff_s or self._poll_interval_s
-            self._stop_event.wait(sleep_s)
+            if self.told and not self._current_backoff_s:
+                # Then one interval more, so a burst of events is read once.
+                self._logged.wait(self._quiet_s())
+                self._logged.clear()
+            self._stop_event.wait(self._current_backoff_s or self._poll_interval_s)
+
+    def _quiet_s(self) -> float:
+        """How long to wait for an event to be logged before looking anyway."""
+        return QUIET_MAX_S
 
     def status(self) -> dict:
         return {
@@ -314,6 +333,13 @@ class HermesEventsPublisher:
         if not self._health_ready():
             self._enter_backoff()
             return  # not ready: back off, consume nothing (cursor untouched)
+
+        # Nothing logged since the last complete scan: nothing to read. Taken before the read,
+        # so an event landing meanwhile changes the signature and is seen on the next tick.
+        sig = work_items.recent_events_sig()
+        if self._seen == (sig, self._cursor["last_ts"]):
+            return
+        self._seen = None   # set again only if this scan finishes the batch
 
         since = max(0.0, self._cursor["last_ts"] - OVERLAP_WINDOW_S)
         try:
@@ -374,8 +400,10 @@ class HermesEventsPublisher:
                     return  # stop the batch; retry this same event next tick
                 elif outcome == "disabled":
                     return  # _publish_one already flipped _disabled with a reason
+            self._seen = (sig, self._cursor["last_ts"])
         finally:
-            _save_cursor(self._cursor)
+            if batch:
+                _save_cursor(self._cursor)
 
     def _advance(self, event_id: str, ts: float) -> None:
         self._cursor["recent_ids"][event_id] = ts

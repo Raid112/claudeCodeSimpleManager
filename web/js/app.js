@@ -90,6 +90,18 @@ class Splitter {
     }
 }
 
+// Changes arrive through the push socket (web/js/push.js). App._tick does only what no event
+// announces, this often; with the socket down it also polls, at the pace the app always had.
+const TICK_MS = 15000;
+const POLL_TICK_MS = 2000;
+const POLL_ITEMS_MS = 5000;
+// Pending approvals carry a capability that expires in 120 s: renewed while a card is up.
+const APPROVALS_RENEW_MS = 45000;
+// The backend compares CPU samples taken 60 s apart (PtyManager.suspend_session).
+const SUSPEND_ASK_MS = 30000;
+const WAKE_POLL_MS = 121000;       // Bridge.poll_wake reads the Graph at most every 120 s
+const INLINE_EDITORS = '.wi-desc-input, .wi-proj-input, .sidebar-rename-input, .tab-rename-input';
+
 class App {
     constructor() {
         this.terminals = {};  // { sessionId: { instance: TerminalInstance, groupName, container } }
@@ -97,11 +109,19 @@ class App {
         this.wsPort = null;
         this._isRenaming = false;
         this._adoptingExternal = new Set();
+        this._closed = new Set();        // ids this page closed: never adopted back
+        this._opening = 0;               // open_terminal calls in flight (_applyTerminals)
+        this.push = null;                // PushClient
+        this._serverTerminals = [];      // last get_terminals() answer
+        this._lastRun = {};              // _tick: chore -> when it last ran
+        this._savedSessions = null;      // what sessions.json already has (_saveSessions)
+        // True until init() has the last session's tabs back. Nothing is saved before that: an
+        // empty tab list written over sessions.json would lose them.
+        this._restoring = true;
 
-        // Work-items snapshot ({version, items, session_links}), refreshed after local
-        // mutations and periodically so external actors (Hermes/gateway) appear without
-        // requiring an app restart. Live state (running/ready) is joined in from get_terminals
-        // at render time.
+        // Work-items snapshot ({version, items, session_links}), pushed by the backend on
+        // every change, whoever made it (this page, Hermes, a claude tab). Live state
+        // (running/ready) is joined in from get_terminals at render time.
         this.workItems = { items: [], session_links: {} };
 
         // Gaveta: id do work item travado (só as abas dele ficam expandidas). null = nada travado.
@@ -110,7 +130,7 @@ class App {
         this.sidebarCollapsed = false;
         // Cabeçalhos colapsados da sidebar (layout.collapsed_sections). "Fechados" começa fechado.
         this.collapsedSections = new Set(['closed']);
-        // Abas fechadas nas últimas 24h (terminal/recent_closed.py), lidas no tick de 5s.
+        // Abas fechadas nas últimas 24h (terminal/recent_closed.py).
         this.recentClosedTabs = [];
 
         this.sidebarEl = document.getElementById('sidebar-groups');
@@ -128,7 +148,7 @@ class App {
             document.getElementById('terminal-pane'),
             document.getElementById('composer-pane'),
         );
-        this.splitter.onResize = () => this._fitActiveTerminal();
+        this.splitter.onResize = () => this._queueFit();
 
         // Composer (bottom message editor)
         this.composer = new Composer(this);
@@ -138,7 +158,7 @@ class App {
         this.agentApprovals = new AgentApprovals(this, document.getElementById('agent-approvals'));
         const reloadSessionsBtn = document.getElementById('reload-sessions-btn');
         if (reloadSessionsBtn) {
-            reloadSessionsBtn.addEventListener('click', () => this.refreshStatus());
+            reloadSessionsBtn.addEventListener('click', () => { this.sidebar.loadLaunchers(); this.refreshStatus(); });
         }
         const softBtn = document.getElementById('soft-reload-btn');
         if (softBtn) softBtn.addEventListener('click', () => this._softReload(softBtn));
@@ -169,23 +189,11 @@ class App {
             }
         }, true);
 
-        // Status polling
-        setInterval(() => this.refreshStatus(), 2000);
-        // Skip the poll while a dispatch (approve/retry) is in flight: dispatch
-        // is synchronous and can visibly block on the pywebview thread (Task 2),
-        // so a poll firing mid-dispatch would just queue behind it and then
-        // re-render the card out from under the pending "Enviando…" state.
-        // refresh() itself also guards on this, but checking here first skips
-        // the round trip entirely instead of firing it and discarding the result.
-        setInterval(() => {
-            if (!this.agentApprovals.dispatchInFlight) this.agentApprovals.refresh();
-        }, 2000);
-
-        // Cache-timer tick — re-render tab bar each 15s so MM:SS counts down visibly
-        // without coupling to the heavier 2s status poll.
-        setInterval(() => {
-            if (Object.keys(this.terminals).length > 0) this.tabBar.render({ onlyIfChanged: true });
-        }, 15000);
+        document.addEventListener('visibilitychange', () => this._onVisibility());
+        for (const event of ['focus', 'blur']) window.addEventListener(event, () => {
+            const active = this.terminals[this.activeTerminalId];
+            if (active) active.instance.syncView();
+        });
 
         this._bindSidebarResize();
         const toggleBtn = document.getElementById('sidebar-toggle-btn');
@@ -216,12 +224,117 @@ class App {
         try { window.pywebview.api.set_layout({ collapsed_sections: [...this.collapsedSections] }); } catch (e) {}
     }
 
+    // ---------- changes from the backend ----------
+    _startPush(channel) {
+        this.push = new PushClient({
+            getChannel: () => window.pywebview.api.get_push_channel(),
+            onTopic: (topic, data) => this._onPush(topic, data),
+            onState: (up) => {
+                if (typeof UiLog !== 'undefined') UiLog.push(up ? 'push.up' : 'push.down', {});
+                this._tick();   // down: start polling now; up: stop
+            },
+        });
+        if (typeof UiLog !== 'undefined') UiLog.useSocket((batch) => this.push.log(batch));
+        this.push.start(channel);
+    }
+
+    _onPush(topic, data) {
+        if (topic === 'terminals') this._applyTerminals(data);
+        else if (topic === 'work_items') {
+            this._applyWorkItems(data, { waitEditor: true });
+            if (this._gotItems) this._gotItems();
+        } else if (topic === 'closed_tabs') {
+            if (this._applyClosedTabs(data) && !document.querySelector(INLINE_EDITORS)) this.sidebar.render({ onlyIfChanged: true });
+        } else if (topic === 'decisions') this.agentApprovals.onChange(data);
+    }
+
+    /** A read-only backend call: over the push socket when it is up, else the bridge. */
+    _read(name) {
+        const ask = () => window.pywebview.api[name]();
+        return this.push && this.push.up ? this.push.read(name).catch(ask) : ask();
+    }
+
+    /** The app's only timer. Every chore has its own period; most of them do nothing until
+     * something is parked, pending or counting down. */
+    _tick() {
+        clearTimeout(this._tickTimer);
+        const live = !!(this.push && this.push.up);
+        this._tickTimer = setTimeout(() => this._tick(), live ? TICK_MS : POLL_TICK_MS);
+        const now = Date.now();
+        const due = (chore, every) => {
+            if (now - (this._lastRun[chore] || 0) < every - 100) return false;
+            this._lastRun[chore] = now;
+            return true;
+        };
+        if (!live) {
+            if (due('status', POLL_TICK_MS)) this.refreshStatus();
+            if (due('items', POLL_ITEMS_MS)) this._pollItems();
+        }
+        // Not while a dispatch (approve/retry) is in flight: it is synchronous and can visibly
+        // block, and a refresh would re-render the card out from under its "Enviando…".
+        if (!this.agentApprovals.dispatchInFlight
+            && (live ? this.agentApprovals.needsRenewal && due('approvals', APPROVALS_RENEW_MS) : due('approvals', POLL_TICK_MS))) {
+            this.agentApprovals.refresh();
+        }
+        if (due('labels', TICK_MS)) this._renderLabels();
+        if (due('suspend', SUSPEND_ASK_MS)) this._reconcileSuspension();
+        if (due('wake', WAKE_POLL_MS)) this._pollWake();
+        if (!this._restoring && due('save', TICK_MS)) this._saveSessions();
+    }
+
+    /** The push socket is down: what the 5 s poll used to do. */
+    async _pollItems() {
+        if (document.querySelector(INLINE_EDITORS)) return;
+        const items = await this.refreshWorkItems();
+        // refreshWorkItems já redesenhou se o snapshot mudou; senão, só a lista de fechados.
+        if (await this.refreshClosedTabs() && !items) await this.sidebar.render();
+    }
+
+    /** What changes with the clock alone: cache countdowns, "há 5m", the usage chips. */
+    _renderLabels() {
+        if (document.hidden) return;
+        this.tabBar.updateLabels();
+        this._renderUsageLimits(this._serverTerminals);
+        const active = this.terminals[this.activeTerminalId];
+        if (active && active.instance.updateLabels) active.instance.updateLabels();
+        if (!this._isRenaming) this.sidebar.render({ onlyIfChanged: true });
+    }
+
+    /** Minimized or restored. Nothing is drawn while minimized, and the tab on screen gets its
+     * output at the pace of the ones behind it. */
+    _onVisibility() {
+        const active = this.terminals[this.activeTerminalId];
+        if (active) active.instance.setVisible(!document.hidden);
+        if (!document.hidden) this._renderLabels();
+    }
+
+    /** A tab's own status moved (its socket, its output going quiet). */
+    onTabStatus() {
+        if (this._statusQueued) return;
+        this._statusQueued = true;
+        setTimeout(() => {
+            this._statusQueued = false;
+            if (this.push && this.push.up) this._renderStatus();
+            else this.refreshStatus();
+        }, 30);
+    }
+
+    _renderStatus() {
+        // Skip re-render while user is editing a tab name
+        if (this._isRenaming || this._restoring) return;
+        this.tabBar.render({ onlyIfChanged: true });
+        this.sidebar.render({ onlyIfChanged: true });
+        if (this.composer) this.composer.refreshTarget();
+    }
+
     // ---------- fechados recentemente ----------
     async refreshClosedTabs() {
-        const api = window.pywebview && window.pywebview.api;
-        if (!api || typeof api.list_closed_tabs !== 'function') return false;   // app sem restart
         let next;
-        try { next = await api.list_closed_tabs(); } catch (e) { return false; }
+        try { next = await this._read('list_closed_tabs'); } catch (e) { return false; }
+        return this._applyClosedTabs(next);
+    }
+
+    _applyClosedTabs(next) {
         next = Array.isArray(next) ? next : [];
         if (JSON.stringify(next) === JSON.stringify(this.recentClosedTabs)) return false;
         this.recentClosedTabs = next;
@@ -264,10 +377,8 @@ class App {
             // Task aguardando: reabrir a aba é voltar a trabalhar nela.
             const it = rec.wi_id && (this.workItems.items || []).find(x => x.id === rec.wi_id);
             if (it && !it.done && it.workflow_state === 'waiting') await this.setWorkItemWaiting(it.id, false);
-            const before = new Set(Object.keys(this.terminals));
-            await this.openTerminal(rec.group_name, rec.path, false, resumable ? (rec.claude_session_id || null) : null,
+            sessionId = await this.openTerminal(rec.group_name, rec.path, false, resumable ? (rec.claude_session_id || null) : null,
                 rec.terminal_type || null, providerId, resumable ? (rec.session_key || null) : null);
-            sessionId = Object.keys(this.terminals).find(id => !before.has(id)) || null;
             if (sessionId) {
                 const info = this.terminals[sessionId];
                 if (rec.custom_name) info.customName = rec.custom_name;
@@ -311,7 +422,7 @@ class App {
 
     // ---------- sidebar resize ----------
     /** Arrastar a borda direita da sidebar. O handle mora em .sidebar (não em
-     * #sidebar-groups, que é reescrito inteiro a cada 2s e mataria o arrasto).
+     * #sidebar-groups, que é reescrito inteiro quando algo muda e mataria o arrasto).
      * O fit do xterm só roda no mouseup: cada fit manda um resize do PTY pelo WebSocket. */
     _bindSidebarResize() {
         const handle = document.getElementById('sidebar-resizer');
@@ -356,52 +467,42 @@ class App {
     }
 
     async init() {
-        this.wsPort = await window.pywebview.api.get_ws_port();
+        const fonts = this._fontsReady();
+        const boot = await window.pywebview.api.get_boot();
+        this.wsPort = boot.ws_port;
 
         // Apply saved layout before sessions render so xterm fits the right size on first paint
-        try {
-            const layout = await window.pywebview.api.get_layout();
-            if (layout) {
-                this.splitter.setRatio(layout.split_ratio || 0.6);
-                this.splitter.setCollapsed(!!layout.composer_collapsed);
-                this.setSidebarWidth(layout.sidebar_width || 260);
-                this.lockedWiId = layout.locked_wi_id || null;
-                if (Array.isArray(layout.collapsed_sections)) this.collapsedSections = new Set(layout.collapsed_sections);
-                this.setSidebarCollapsed(!!layout.sidebar_collapsed, false);
-            }
-        } catch (e) { /* defaults remain */ }
+        const layout = boot.layout;
+        if (layout) {
+            this.splitter.setRatio(layout.split_ratio || 0.6);
+            this.splitter.setCollapsed(!!layout.composer_collapsed);
+            this.setSidebarWidth(layout.sidebar_width || 260);
+            this.lockedWiId = layout.locked_wi_id || null;
+            if (Array.isArray(layout.collapsed_sections)) this.collapsedSections = new Set(layout.collapsed_sections);
+            this.setSidebarCollapsed(!!layout.sidebar_collapsed, false);
+        }
+        this.sidebar.setLaunchers(boot.groups, boot.terminal_type);
+        this.composer.setHistory(boot.composer_history);
 
-        // Load work-items snapshot before first sidebar paint so links render immediately.
-        try {
-            this.workItems = await window.pywebview.api.list_work_items();
-        } catch (e) { /* empty default remains */ }
-        await this.refreshClosedTabs();
+        // The first push carries the work items: links render on the first sidebar paint, and
+        // the restore knows which tabs are parked.
+        const firstItems = new Promise((resolve) => { this._gotItems = resolve; });
+        this._startPush(boot.push);
+        const late = await Promise.race([firstItems, new Promise((r) => setTimeout(() => r('late'), 1500))]);
+        this._gotItems = null;
+        if (late) { await this.refreshWorkItems(); await this.refreshClosedTabs(); }
 
         await this.sidebar.render();
         this._updateWelcome();
 
         // xterm mede a célula no open: abrir antes da fonte carregar fixa a métrica do fallback.
-        await this._fontsReady();
-
-        // Restore previous sessions
-        await this._restoreSessions();
-
-        // Periodic session save (every 10s) to survive crashes
-        setInterval(() => this._saveSessions(), 10000);
-
-        // Work Items can also be created/changed through the Hermes gateway, outside this
-        // webview. Keep the sidebar/tab projection fresh without requiring a restart.
-        setInterval(async () => {
-            await this._pollWake();
-            // Uma aba claude também cria item agora (terminal/task_tools.py), então o snapshot
-            // muda sem clique. Com um editor aberto (renomear, descrição) o redesenho espera
-            // o próximo tick. Olha o DOM, não uma flag: sem editor na tela, nada segura.
-            if (document.querySelector('.wi-desc-input, .wi-proj-input, .sidebar-rename-input, .tab-rename-input')) return;
-            const items = await this.refreshWorkItems();
-            // refreshWorkItems já redesenhou se o snapshot mudou; senão, só a lista de fechados.
-            if (await this.refreshClosedTabs() && !items) await this.sidebar.render();
-            await this._reconcileSuspension();
-        }, 5000);
+        await fonts;
+        try {
+            await this._restoreSessions(boot.sessions);
+        } finally {
+            this._restoring = false;
+        }
+        this._tick();
     }
 
     /** OpenMono Nerd (web/fonts) carregada antes do primeiro terminal. Teto de 3s: sem a
@@ -460,7 +561,11 @@ class App {
             const { cols, rows } = inst.term;
             inst.term.write(WAKING_BANNER);
             const ok = await window.pywebview.api.wake_terminal(sessionId, cols, rows);
-            if (ok) inst.suspended = false;
+            if (ok) {
+                inst.suspended = false;
+                inst._ptySize = { cols, rows };
+                inst._sendSize();   // a resize while it was waking went nowhere
+            }
             if (typeof UiLog !== 'undefined') UiLog.push('tab.wake', { session: sessionId, cols, rows, ok: !!ok });
             this.tabBar.render();
             this.sidebar.render();
@@ -472,51 +577,86 @@ class App {
         }
     }
 
+    /** Opens a tab and shows it. Returns its id. */
     async openTerminal(groupName, path, continueSession = false, claudeSessionId = null, terminalType = null, agentSessionId = null, sessionKey = null, suspended = false) {
-        const result = await window.pywebview.api.open_terminal(
-            groupName, path, 120, 30, terminalType, continueSession, claudeSessionId,
-            agentSessionId, sessionKey, !!suspended);
-        const sessionId = result.session_id;
-        // Fresh claude sessions get their claude_session_id at spawn — capture it so the
-        // work-item link is available immediately (no waiting for the 2s poll to backfill).
-        if (!claudeSessionId && result.claude_session_id) {
-            claudeSessionId = result.claude_session_id;
+        const { cols, rows } = this._paneSize();
+        this._opening++;
+        let sessionId;
+        try {
+            const result = await window.pywebview.api.open_terminal(
+                groupName, path, cols, rows, terminalType, continueSession, claudeSessionId,
+                agentSessionId, sessionKey, !!suspended);
+            sessionId = this._addTerminal(result, {
+                group_name: groupName, path, cols, rows, terminal_type: terminalType,
+                claude_session_id: claudeSessionId, agent_session_id: agentSessionId, session_key: sessionKey,
+            });
+        } finally {
+            this._opening--;
         }
+        this.switchToTerminal(sessionId);
+        this._applyTerminals(this._serverTerminals);   // what waited for this call
+        return sessionId;
+    }
 
-        // Create container for this terminal
+    /** The page's side of a tab the backend opened. `spec` = Bridge.open_terminal's arguments. */
+    _addTerminal(result, spec) {
+        const sessionId = result.session_id;
         const wrapper = document.createElement('div');
         wrapper.className = 'terminal-wrapper';
         wrapper.id = `term-${sessionId}`;
         this.terminalContainerEl.appendChild(wrapper);
 
-        // Create xterm instance
         // Instância --sdk: aba claude é SdkTerminalInstance (web/js/sdk-view.js).
         const InstanceClass = (result.sdk && window.SdkTerminalInstance) ? window.SdkTerminalInstance : TerminalInstance;
-        const instance = new InstanceClass(sessionId, this.wsPort, wrapper, result.ws_capability);
+        const instance = new InstanceClass(sessionId, this.wsPort, wrapper, result.ws_capability,
+            { cols: spec.cols, rows: spec.rows });
         instance.suspended = !!result.suspended;
         if (instance.suspended) instance.term.write(SUSPENDED_BANNER);
 
         this.terminals[sessionId] = {
             instance,
-            groupName,
-            path,
+            groupName: spec.group_name,
+            path: spec.path,
             container: wrapper,
-            claudeSessionId: claudeSessionId,
-            agentSessionId: result.agent_session_id || agentSessionId || claudeSessionId || null,
-            sessionKey: result.session_key || sessionKey || null,
-            terminalType: result.terminal_type || terminalType || 'claude',
+            // Fresh claude sessions get their claude_session_id at spawn: the work-item link is
+            // available immediately.
+            claudeSessionId: spec.claude_session_id || result.claude_session_id || null,
+            agentSessionId: result.agent_session_id || spec.agent_session_id || spec.claude_session_id
+                || result.claude_session_id || null,
+            sessionKey: result.session_key || spec.session_key || null,
+            terminalType: result.terminal_type || spec.terminal_type || 'claude',
             customName: null,
         };
+        return sessionId;
+    }
 
-        // Switch to this terminal
-        this.switchToTerminal(sessionId);
-        await this.sidebar.render();
+    /** Columns and rows of a terminal in the pane as it is now, so a program starts at its real
+     * size. It used to start at 120x30 and redraw everything on the first fit. */
+    _paneSize() {
+        for (const info of Object.values(this.terminals)) {
+            if (info.instance._opened) return { cols: info.instance.term.cols, rows: info.instance.term.rows };
+        }
+        const box = document.createElement('div');
+        box.className = 'terminal-wrapper active';
+        box.style.visibility = 'hidden';
+        this.terminalContainerEl.appendChild(box);
+        const probe = new Terminal(TerminalInstance.termOptions);
+        let size = null;
+        try {
+            const fit = new FitAddon.FitAddon();
+            probe.loadAddon(fit);
+            probe.open(box);
+            size = fit.proposeDimensions();
+        } catch (e) { /* the default below */ }
+        probe.dispose();
+        box.remove();
+        return size && size.cols >= 20 && size.rows >= 5 ? { cols: size.cols, rows: size.rows } : { cols: 120, rows: 30 };
     }
 
     switchToTerminal(sessionId) {
         if (!this.terminals[sessionId]) return;
         // Opening a suspended tab (sidebar click, task back to active) brings its process
-        // back. Not during restore: openTerminal switches to every tab it opens.
+        // back. Not during restore: the first tab may be a parked one when all of them are.
         if (!this._restoring && this.terminals[sessionId].instance.suspended) {
             this.wakeTerminal(sessionId);
         }
@@ -534,12 +674,17 @@ class App {
         // Hide all, show active. ResizeObserver on the wrapper will fire once layout settles
         // and call fit() — no double-fit hack needed.
         for (const [id, info] of Object.entries(this.terminals)) {
-            info.container.classList.toggle('active', id === sessionId);
+            if (id === sessionId) continue;
+            info.container.classList.remove('active');
+            info.instance.setVisible(false);
         }
+        this.terminals[sessionId].container.classList.add('active');
+        this.terminals[sessionId].instance.setVisible(!document.hidden);
 
         this._updateWelcome();
-        this.tabBar.render();
-        this.sidebar.render();
+        const redraw = { onlyIfChanged: !document.querySelector(INLINE_EDITORS) };
+        this.tabBar.render(redraw);
+        this.sidebar.render(redraw);
         if (this.composer) this.composer.refreshTarget();
 
         // Focus the terminal so its interactive menus (arrows/Enter/Esc, plan mode,
@@ -564,19 +709,13 @@ class App {
         const info = this.terminals[sessionId];
         if (!info || info._closing) return;
         info._closing = true;   // the 5s refresh and completeWorkItem can both ask for the same tab
-        // "Fechados recentemente": registra antes de matar, enquanto o link e os ids existem.
+        // "Fechados recentemente": lido enquanto o link e os ids existem.
         const closedRec = this._closedTabRecord(sessionId);
-        if (closedRec && typeof window.pywebview.api.record_closed_tab === 'function') {
-            try { await window.pywebview.api.record_closed_tab(closedRec); } catch (e) {}
-        }
 
-        // Dispose xterm + close WS
+        // Off the screen first: the process behind it takes a while to go.
+        this._closed.add(sessionId);
         info.instance.dispose();
         info.container.remove();
-
-        // Kill PTY on server
-        await window.pywebview.api.close_terminal(sessionId);
-
         delete this.terminals[sessionId];
 
         // Switch to another tab or show welcome. Só abas visíveis na barra: cair numa aba
@@ -586,16 +725,22 @@ class App {
             this.switchToTerminal(remaining[remaining.length - 1]);
         } else {
             this._clearActive();
+            this.sidebar.render();
         }
 
-        await this.refreshClosedTabs();
-        await this.sidebar.render();
+        // Registra antes de matar.
+        if (closedRec) {
+            try { await window.pywebview.api.record_closed_tab(closedRec); } catch (e) {}
+        }
+        await window.pywebview.api.close_terminal(sessionId);
+        if (await this.refreshClosedTabs()) await this.sidebar.render({ onlyIfChanged: true });
         this._saveSessions();
     }
 
     async addGroup() {
         const result = await window.pywebview.api.add_group();
         if (result) {
+            await this.sidebar.loadLaunchers();
             await this.sidebar.render();
         }
     }
@@ -615,7 +760,8 @@ class App {
             this.terminalContainerEl.appendChild(wrapper);
 
             const InstanceClass = (serverData.sdk && window.SdkTerminalInstance) ? window.SdkTerminalInstance : TerminalInstance;
-            const instance = new InstanceClass(sessionId, this.wsPort, wrapper, capability);
+            const instance = new InstanceClass(sessionId, this.wsPort, wrapper, capability, this._paneSize());
+            instance._ptySize = null;   // started by the gateway at a size of its own
             instance.backendState = serverData.state || null;
             instance.backendStateTs = serverData.state_ts ? serverData.state_ts * 1000 : null;
             instance.modState = serverData.mod_state || null;
@@ -642,6 +788,9 @@ class App {
         const el = document.getElementById('usage-limits');
         if (!el) return;
         const summary = UsageLimits.summarize(serverTerminals, Date.now());
+        const shown = JSON.stringify(summary && summary.items);
+        if (shown === this._usageShown) return;
+        this._usageShown = shown;
         el.hidden = !summary;
         el.replaceChildren();
         if (!summary) return;
@@ -649,14 +798,24 @@ class App {
             const chip = document.createElement('span');
             chip.className = `usage-chip ${item.level}`;
             chip.textContent = item.text;
-            chip.title = `${item.title} (leitura há ${summary.ageSec}s)`;
+            // The age is read when somebody looks, instead of rewriting the chips to count it.
+            chip.addEventListener('mouseenter', () => {
+                const now = UsageLimits.summarize(this._serverTerminals, Date.now());
+                chip.title = `${item.title} (leitura há ${now ? now.ageSec : '?'}s)`;
+            });
             el.appendChild(chip);
         }
     }
 
+    /** Ask for the tabs' state now (reload button, or the push socket is down). */
     async refreshStatus() {
-        // Update alive status from backend
-        const serverTerminals = await window.pywebview.api.get_terminals();
+        let serverTerminals;
+        try { serverTerminals = await this._read('get_terminals'); } catch (e) { return; }
+        await this._applyTerminals(serverTerminals);
+    }
+
+    async _applyTerminals(serverTerminals) {
+        this._serverTerminals = serverTerminals;
         const serverMap = {};
         let sessionMetadataChanged = false;
         for (const t of serverTerminals) {
@@ -665,11 +824,14 @@ class App {
         this._renderUsageLimits(serverTerminals);
 
         // Sessions opened through the Hermes gateway already have a PTY. Attach the
-        // frontend to that PTY instead of opening a second one. This also makes the
-        // manual reload button useful when the first poll raced the gateway dispatch.
-        const externalSessions = findExternalSessions(serverTerminals, Object.keys(this.terminals));
-        for (const session of externalSessions) {
-            await this._adoptExternalSession(session);
+        // frontend to that PTY instead of opening a second one. A tab this page is opening is
+        // announced before its open_terminal call returns, and is not one of those: the list is
+        // looked at again when the call is done.
+        if (!this._opening && !this._restoring) {
+            const known = new Set([...Object.keys(this.terminals), ...this._closed]);
+            for (const session of findExternalSessions(serverTerminals, known)) {
+                await this._adoptExternalSession(session);
+            }
         }
 
         for (const [id, info] of Object.entries(this.terminals)) {
@@ -682,6 +844,7 @@ class App {
                 // link). Not just the first-detect case, or restore would resume the old id.
                 if (serverData.claude_session_id && serverData.claude_session_id !== info.claudeSessionId) {
                     info.claudeSessionId = serverData.claude_session_id;
+                    sessionMetadataChanged = true;
                 }
                 if (serverData.agent_session_id && serverData.agent_session_id !== info.agentSessionId) {
                     info.agentSessionId = serverData.agent_session_id;
@@ -698,6 +861,7 @@ class App {
                 info.instance.backendState = serverData.state || null;
                 info.instance.backendStateTs = serverData.state_ts ? serverData.state_ts * 1000 : null;
                 info.instance.modState = serverData.mod_state || null;
+                info.instance.syncView();
                 this._maybePlayStateSound(id, info.instance, serverData.state, serverData.state_ts);
             }
         }
@@ -705,20 +869,13 @@ class App {
         // Persist provider IDs as soon as Codex/OpenCode discovery completes; a
         // quick app close must not lose the only information needed for resume.
         if (sessionMetadataChanged) this._saveSessions();
-
-        // Skip re-render while user is editing a tab name
-        if (this._isRenaming) return;
-
-        // Always re-render to pick up ready/running transitions based on idle time
-        this.tabBar.render({ onlyIfChanged: true });
-        await this.sidebar.render({ onlyIfChanged: true });
-        if (this.composer) this.composer.refreshTarget();
+        this._renderStatus();
     }
 
     /**
      * Edge-trigger transition sounds from the authoritative hook state.
      * Driven by state_ts (each hook event bumps it) so it fires once per real
-     * transition, not once per 2s poll. First observation sets a baseline with
+     * transition, not once per message. First observation sets a baseline with
      * no sound, so restoring sessions with pre-existing state stays silent.
      */
     _maybePlayStateSound(id, instance, state, stateTs) {
@@ -776,56 +933,80 @@ class App {
         if (typeof UiLog !== 'undefined' && UiLog.push) UiLog.push('soft.reload', { ok: !!r.ok, summary: r.summary, needs_restart: hard, errors: r.errors || [] });
     }
 
-    async _restoreSessions() {
-        try {
-            const saved = await window.pywebview.api.load_sessions();
-            if (!saved || !saved.tabs || saved.tabs.length === 0) return;
-
-            this._restoring = true;
-            for (const tab of saved.tabs) {
-                try {
-                    const tType = tab.terminal_type || null;
-                    const providerSessionId = tab.agent_session_id || tab.claude_session_id || null;
-                    if (providerSessionId) {
-                        // Parked task's tab: registered without a process (the backend
-                        // ignores it for a tab that cannot resume as itself).
-                        const parked = SuspendPolicy.savedTabWaiting(tab, this.workItems);
-                        await this.openTerminal(tab.group_name, tab.path, false, tab.claude_session_id, tType, providerSessionId, tab.session_key || null, parked);
-                    } else {
-                        await this.openTerminal(tab.group_name, tab.path, tType === 'claude', null, tType, null, tab.session_key || null);
-                    }
-                    // Restore custom name + cache timer if saved
-                    const lastId = Object.keys(this.terminals).pop();
-                    if (lastId) {
-                        if (tab.custom_name) this.terminals[lastId].customName = tab.custom_name;
-                        if (tab.last_message_time) {
-                            this.terminals[lastId].instance.lastUserMessageTime = tab.last_message_time;
-                        }
-                    }
-                } catch (e) {
-                    console.warn(`Failed to restore tab ${tab.group_name}, trying fresh`, e);
-                    try {
-                        await this.openTerminal(tab.group_name, tab.path, false, null, tab.terminal_type || null, null, tab.session_key || null);
-                    } catch (e2) {
-                        console.error(`Failed to open terminal for ${tab.group_name}`, e2);
-                    }
-                }
+    /** Last session's tabs. The one that was on screen opens first and alone; the others come in
+     * one call, side by side, and build their terminal when they are first shown. */
+    async _restoreSessions(saved) {
+        const tabs = (saved && saved.tabs) || [];
+        if (!tabs.length) return;
+        const api = window.pywebview.api;
+        const { cols, rows } = this._paneSize();
+        // Aba de task aguardando não abre como ativa: mora na sidebar.
+        const parked = tabs.map((tab) => SuspendPolicy.savedTabWaiting(tab, this.workItems));
+        const specs = tabs.map((tab, i) => {
+            const type = tab.terminal_type || null;
+            const providerId = tab.agent_session_id || tab.claude_session_id || null;
+            return {
+                group_name: tab.group_name, path: tab.path, cols, rows, terminal_type: type,
+                continue_session: !providerId && type === 'claude',
+                claude_session_id: providerId ? tab.claude_session_id : null,
+                agent_session_id: providerId,
+                session_key: tab.session_key || null,
+                // Parked task's tab: registered without a process (the backend
+                // ignores it for a tab that cannot resume as itself).
+                suspended: !!providerId && parked[i],
+            };
+        });
+        const wanted = saved.active_tab_index || 0;
+        const first = tabs[wanted] && !parked[wanted] ? wanted : Math.max(0, parked.indexOf(false));
+        const ids = new Array(tabs.length).fill(null);
+        const place = (i, result, spec = specs[i]) => {
+            if (!result || !result.session_id) {
+                console.warn(`Failed to restore tab ${tabs[i].group_name}`, result && result.error);
+                return;
             }
-            this._restoring = false;
+            const id = ids[i] = this._addTerminal(result, spec);
+            if (tabs[i].custom_name) this.terminals[id].customName = tabs[i].custom_name;
+            if (tabs[i].last_message_time) this.terminals[id].instance.lastUserMessageTime = tabs[i].last_message_time;
+        };
 
-            // Switch to previously active tab
-            const terminalIds = Object.keys(this.terminals);
-            const activeIdx = saved.active_tab_index || 0;
-            // Aba de task aguardando não abre como ativa: mora na sidebar.
-            const visible = terminalIds.filter(id => !this.isTabHidden(id));
-            const want = terminalIds[activeIdx];
-            const pick = want && !this.isTabHidden(want) ? want : visible[0];
-            if (pick) this.switchToTerminal(pick);
-            else if (terminalIds.length) this._clearActive();
+        this._opening++;
+        try {
+            place(first, (await api.open_terminals([specs[first]]))[0]);
+            if (ids[first] && !parked[first]) this.switchToTerminal(ids[first]);
+            const others = tabs.map((_, i) => i).filter((i) => i !== first);
+            if (others.length) {
+                const results = await api.open_terminals(others.map((i) => specs[i]));
+                others.forEach((i, k) => place(i, results[k]));
+            }
+            // A tab that did not come back opens fresh, in its folder.
+            for (let i = 0; i < tabs.length; i++) {
+                if (ids[i]) continue;
+                const fresh = {
+                    group_name: tabs[i].group_name, path: tabs[i].path, cols, rows,
+                    terminal_type: tabs[i].terminal_type || null, session_key: tabs[i].session_key || null,
+                };
+                place(i, (await api.open_terminals([fresh]))[0], fresh);
+            }
         } catch (e) {
             console.error('Session restore failed:', e);
+        } finally {
             this._restoring = false;
+            this._opening--;
         }
+        // Tab order is this object's key order, and they were added first tab first.
+        // One closed while the others were coming back is not there any more.
+        const placed = ids.filter((id) => id && this.terminals[id]);
+        this.terminals = Object.fromEntries([...placed, ...Object.keys(this.terminals).filter((id) => !placed.includes(id))]
+            .map((id) => [id, this.terminals[id]]));
+        const visible = placed.filter((id) => !this.isTabHidden(id));
+        if (!this.activeTerminalId || !visible.includes(this.activeTerminalId)) {
+            if (visible.length) this.switchToTerminal(visible[0]);
+            else if (placed.length) this._clearActive();
+        }
+        this.tabBar.render();
+        await this.sidebar.render();
+        this._applyTerminals(this._serverTerminals);
+        if (typeof UiLog !== 'undefined') UiLog.push('restore.done', { tabs: placed.length, of: tabs.length });
     }
 
     _saveSessions() {
@@ -853,11 +1034,12 @@ class App {
             i++;
         }
 
-        if (tabs.length > 0) {
-            window.pywebview.api.save_sessions(tabs, activeIndex);
-        } else {
-            window.pywebview.api.clear_sessions();
-        }
+        const text = JSON.stringify([tabs, activeIndex]);
+        if (text === this._savedSessions) return;
+        this._savedSessions = text;
+        const api = window.pywebview.api;
+        Promise.resolve(tabs.length > 0 ? api.save_sessions(tabs, activeIndex) : api.clear_sessions())
+            .catch(() => { this._savedSessions = null; });   // the next tick tries again
     }
 
     getDisplayName(sessionId) {
@@ -958,32 +1140,48 @@ class App {
     /** Pergunta ao backend se alguém respondeu num item parado (ele mesmo se limita a uma
      * ida ao Graph a cada 2 min). Fica no tick do frontend de propósito: a escrita no store
      * passa pelo mesmo caminho das ações do usuário, em vez de uma thread mexendo no arquivo
-     * sozinha. O re-render sai do refreshWorkItems logo em seguida. */
+     * sozinha. Só item de Teams tem sinal de resposta; o re-render vem no push do store. */
     async _pollWake() {
+        if (!(this.workItems.items || []).some(it => !it.done && it.source === 'teams' && it.workflow_state === 'waiting')) return;
         try { await window.pywebview.api.poll_wake(); } catch (e) { /* offline/Graph fora */ }
     }
 
     /** Refetch the work-items snapshot and re-render the sidebar/tabs. Call after mutations. */
     async refreshWorkItems() {
-        let closedBehindUs = [];
         try {
-            const next = await window.pywebview.api.list_work_items();
-            // Avoid rebuilding the sidebar/tab DOM on every polling tick when the snapshot
-            // did not change. This keeps drag state and active UI interactions stable.
-            if (JSON.stringify(next) === JSON.stringify(this.workItems)) return false;
-            // Done outside the sidebar button (a Claude tab's complete_task): same effect as the
-            // button, the task's tabs close. Read before this.workItems is replaced, because the
-            // tab -> task link is resolved through the snapshot.
-            closedBehindUs = wiNewlyDoneIds(this.workItems.items, next.items)
-                .flatMap(id => this.tabsOfItem(id));
-            this.workItems = next;
+            return await this._applyWorkItems(await this._read('list_work_items'));
         } catch (e) {
             console.warn('list_work_items failed', e);
             return false;
         }
-        await this.sidebar.render();
-        this.tabBar.render();
+    }
+
+    /** Returns whether the snapshot changed (and the sidebar/tabs were redrawn). `waitEditor`:
+     * nobody here asked for this one, so with an inline editor open (rename, description) it
+     * waits for the editor to close. Looks at the DOM, not a flag: no editor on screen, nothing
+     * holds. */
+    async _applyWorkItems(next, { waitEditor = false } = {}) {
+        clearTimeout(this._heldTimer);
+        if (waitEditor && document.querySelector(INLINE_EDITORS)) {
+            this._heldTimer = setTimeout(() => this._applyWorkItems(next, { waitEditor }), 500);
+            return false;
+        }
+        // An unchanged snapshot rebuilds nothing: drag state and open menus survive.
+        const text = JSON.stringify(next);
+        if (text === this._itemsText) return false;
+        this._itemsText = text;
+        // Done outside the sidebar button (a Claude tab's complete_task): same effect as the
+        // button, the task's tabs close. Read before this.workItems is replaced, because the
+        // tab -> task link is resolved through the snapshot.
+        const closedBehindUs = wiNewlyDoneIds(this.workItems.items, next.items)
+            .flatMap(id => this.tabsOfItem(id));
+        this.workItems = next;
+        // An editor still on screen is one whose text was just saved: rebuild it away.
+        const redraw = { onlyIfChanged: !document.querySelector(INLINE_EDITORS) };
+        await this.sidebar.render(redraw);
+        this.tabBar.render(redraw);
         for (const id of closedBehindUs) await this.closeTerminal(id);
+        this._reconcileSuspension();   // a task that came back wakes its tabs now
         return true;
     }
 
@@ -1120,7 +1318,7 @@ class App {
         // Usa a favorita (clone) ou a primeira do config — abrir na pasta errada custa um
         // fechar-aba; não abrir nada é um botão morto.
         if (!group || !path) {
-            const groups = await window.pywebview.api.get_groups();
+            const groups = this.sidebar.groups;
             const g = groups.find(x => /clone/i.test(x.name)) || groups[0];
             if (g) { group = g.name; path = g.path; }
         }
@@ -1128,14 +1326,20 @@ class App {
             console.warn('openTerminalForItem: no folder known for item', wiId);
             return;
         }
-        await this.openTerminal(group, path);
-        if (this.activeTerminalId) await this.linkSessionToItem(this.activeTerminalId, wiId);
+        await this.linkSessionToItem(await this.openTerminal(group, path), wiId);
     }
 
     _fitActiveTerminal() {
         if (this.activeTerminalId && this.terminals[this.activeTerminalId]) {
             this.terminals[this.activeTerminalId].instance.fit();
         }
+    }
+
+    /** One fit per frame while the splitter is dragged: each one is a layout and a PTY resize. */
+    _queueFit() {
+        if (this._fitQueued) return;
+        this._fitQueued = true;
+        requestAnimationFrame(() => { this._fitQueued = false; this._fitActiveTerminal(); });
     }
 
     _updateWelcome() {
@@ -1147,7 +1351,10 @@ class App {
     /** Nenhuma aba ativa (as que restam estão aguardando na sidebar). */
     _clearActive() {
         this.activeTerminalId = null;
-        for (const info of Object.values(this.terminals)) info.container.classList.remove('active');
+        for (const info of Object.values(this.terminals)) {
+            info.container.classList.remove('active');
+            info.instance.setVisible(false);
+        }
         this._updateWelcome();
         this.tabBar.render();
         if (this.composer) this.composer.refreshTarget();

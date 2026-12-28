@@ -15,6 +15,10 @@
  * claude_session_id (session_links) ↔ terminal.claudeSessionId.
  */
 
+// Each top-level element of the sidebar's HTML starts with PIECE (web/js/pieces.js), which is
+// where render() cuts it to redraw only what changed.
+if (typeof PieceList === 'undefined' && typeof require === 'function') Object.assign(globalThis, require('./pieces.js'));
+
 const SRC_COLOR = { jira: 'var(--t-issue)', teams: 'var(--t-msg)', manual: 'var(--t-todo)' };
 
 function wiWaitingElapsed(tsSeconds, nowMs = Date.now()) {
@@ -81,6 +85,8 @@ class Sidebar {
         this.app = app;
         this.expandedGroups = new Set();      // legacy group expand (unused in chip mode)
         this._terminalType = 'claude';
+        this.groups = null;                   // launcher folders (config.json), see loadLaunchers
+        this._list = null;                    // PieceList
         this._moreGroups = false;             // "Nova aba" chips: show all vs favourites
         this._dragId = null;                  // work item id being dragged (reorder)
     }
@@ -95,7 +101,7 @@ class Sidebar {
     /** Section head with a working caret. `extra` goes after the title (count, ＋). */
     _secHead(key, title, extra = '', cls = '', attrs = '') {
         const caret = this._isCollapsed(key) ? '▶' : '▼';
-        return `<div class="sec-head ${cls}" data-togglesec="${key}"${attrs}><span class="caret">${caret}</span>${title}${extra}</div>`;
+        return `${PIECE}<div class="sec-head ${cls}" data-togglesec="${key}"${attrs}><span class="caret">${caret}</span>${title}${extra}</div>`;
     }
 
     // ---------- status / due helpers ----------
@@ -212,7 +218,7 @@ class Sidebar {
             label = m >= 10 ? `${m}m` : `${m}:${String(totalSec % 60).padStart(2, '0')}`;
             title = `Cache renova em ${label}`;
         }
-        return `<span class="cache-timer ${urgency}" title="${title}">${label}</span>`;
+        return `<span class="cache-timer ${urgency}" title="${title}" data-live>${label}</span>`;
     }
 
     _waitingCacheSummary(sessions) {
@@ -227,20 +233,38 @@ class Sidebar {
         if (!values.length) return '';
         const min = values[0];
         if (min.urgency === 'expired' || min.ms <= 0) {
-            return '<span class="wait-cache expired">cache exp</span>';
+            return '<span class="wait-cache expired" title="Menor cache entre as abas" data-live>cache exp</span>';
         }
         const totalMin = Math.max(0, Math.floor(min.ms / 60000));
         const label = totalMin >= 60
             ? `${Math.floor(totalMin / 60)}h${String(totalMin % 60).padStart(2, '0')}`
             : `${totalMin}m`;
-        return `<span class="wait-cache ${min.urgency}" title="Menor cache entre as abas">cache ${label}</span>`;
+        return `<span class="wait-cache ${min.urgency}" title="Menor cache entre as abas" data-live>cache ${label}</span>`;
     }
 
     // ---------- render ----------
-    async render(opts = {}) {
-        const groups = await window.pywebview.api.get_groups();
-        try { this._terminalType = await window.pywebview.api.get_terminal_type(); } catch (e) {}
+    /** The launcher's folders and terminal type. They change through this page, so they are
+     * kept: asking for both on every render put two bridge calls in front of a tab switch. */
+    setLaunchers(groups, terminalType) {
+        this.groups = groups || [];
+        if (terminalType) this._terminalType = terminalType;
+    }
 
+    async loadLaunchers() {
+        const api = window.pywebview.api;
+        let type = null;
+        try { type = await api.get_terminal_type(); } catch (e) {}
+        this.setLaunchers(await api.get_groups(), type);
+    }
+
+    /** `onlyIfChanged`: touch only what differs from the last render. Without it everything is
+     * rebuilt, which is how callers discard DOM they edited in place. */
+    async render(opts = {}) {
+        if (!this.groups) await this.loadLaunchers();
+        this._render(opts);
+    }
+
+    _render(opts) {
         const links = this.app.workItems.session_links || {};
         const allItems = this.app.workItems.items || [];
         const base = wiPartitionWorkItems(allItems);
@@ -285,16 +309,12 @@ class Sidebar {
         html += this._renderWorkSection(doing, queued, sessionsByItem);
         html += this._renderWaiting(waitingItems, sessionsByWaiting);
         html += this._renderAvulso(avulso);
-        html += this._renderNovaAba(groups);
+        html += this._renderNovaAba(this.groups);
         html += this._renderRecentlyClosed(allItems);
         this._renderRail(doing, sessionsByItem, waitingItems.length);
 
-        // Same rule as TabBar.render: the 2 s poll skips an identical rebuild.
-        if (opts.onlyIfChanged && html === this._lastHtml) return;
-        this._lastHtml = html;
-        this.container.innerHTML = html;
-        this._renderTypeSelector();
-        this._bindEvents();
+        if (!this._list) this._list = new PieceList(this.container, (root) => this._bindEvents(root));
+        if (this._list.render(PieceList.split(html), !opts.onlyIfChanged) === 'all') this._renderTypeSelector();
     }
 
     _renderWorkSection(doing, queued, sessionsByItem) {
@@ -314,7 +334,7 @@ class Sidebar {
             '', ' title="tasks sem aba aberta"');
         if (this._isCollapsed('queued')) return html;
         if (!doing.length && !queued.length) {
-            html += `<div class="empty-hint">Crie um work item no ＋ ou vincule uma aba a uma issue, mensagem ou TODO</div>`;
+            html += `${PIECE}<div class="empty-hint">Crie um work item no ＋ ou vincule uma aba a uma issue, mensagem ou TODO</div>`;
             return html;
         }
         queued.forEach((it, idx) => { html += this._renderWorkCard(it, idx, [], 'queued'); });
@@ -338,7 +358,7 @@ class Sidebar {
             : '';
 
         const isLocked = this.app.lockedWiId === it.id;
-        html += `<div class="wi ${hasRunning ? 'has-running' : ''} ${isLocked ? 'locked' : ''}" data-wi="${it.id}" data-sec="${sec}" draggable="true" style="--c:${color}">`;
+        html += `${PIECE}<div class="wi ${hasRunning ? 'has-running' : ''} ${isLocked ? 'locked' : ''}" data-wi="${it.id}" data-sec="${sec}" draggable="true" style="--c:${color}">`;
         html += `<div class="wi-top" data-lockwi="${it.id}" title="${isLocked ? 'clique para destravar (mostra todas as abas)' : 'clique para travar: só as abas deste item ficam expandidas'}">`;
         html += `<span class="pri" title="arraste para repriorizar">${idx + 1}</span>`;
         html += `<div class="wi-body">`;
@@ -380,13 +400,13 @@ class Sidebar {
             const sess = sessionsByItem[it.id] || [];
             const since = wiWaitingElapsed(it.waiting_since);
             const tabs = sess.length ? `${sess.length} aba${sess.length === 1 ? '' : 's'}` : 'sem aba viva';
-            html += `<div class="wi wi-waiting" data-wi="${it.id}" style="--c:${color}">`;
+            html += `${PIECE}<div class="wi wi-waiting" data-wi="${it.id}" style="--c:${color}">`;
             html += `<div class="wi-top">`;
             html += `<span class="wait-pulse d-waiting"></span>`;
             html += `<div class="wi-body"><div class="l1">${this._numChip((this._numbers || {})[it.id])}<span class="wi-key">${this._esc(this._keyLabel(it))}</span>`;
             const auto = it.source === 'teams' && (it.external_key || '').startsWith('teams:');
             html += `<span class="wait-label" title="${auto ? 'volta sozinho quando a pessoa responder' : 'sem sinal de resposta: retome pela seta'}">`
-                + `${auto ? 'aguardando resposta' : 'aguardando'}</span><span class="wait-since">há ${since}</span></div>`;
+                + `${auto ? 'aguardando resposta' : 'aguardando'}</span><span class="wait-since" data-live>há ${since}</span></div>`;
             html += `<div class="wi-title">${this._esc(it.title)}</div>`;
             html += this._descLine(it);
             html += `<div class="wait-meta"><span>${tabs}</span>${this._waitingCacheSummary(sess)}${this._projSlot(it)}</div></div>`;
@@ -411,7 +431,7 @@ class Sidebar {
         if (avulso.length === 0) return '';
         let html = this._secHead('avulso', 'Avulso', `<span class="count">${avulso.length}</span>`);
         if (this._isCollapsed('avulso')) return html;
-        html += `<div class="wi" style="--c:#2f2f38">`;
+        html += `${PIECE}<div class="wi" style="--c:#2f2f38">`;
         avulso.forEach((s, i) => {
             const st = this._sessionStatus(s.ptyId);
             const active = this.app.activeTerminalId === s.ptyId;
@@ -435,7 +455,7 @@ class Sidebar {
         const shown = this._moreGroups ? rest : rest.slice(0, 7);
         let html = this._secHead('nova', 'Nova aba');
         if (this._isCollapsed('nova')) return html;
-        html += `<div class="chips">`;
+        html += `${PIECE}<div class="chips">`;
         for (const g of fav) {
             html += `<span class="chip fav" data-group="${this._esc(g.name)}" data-path="${this._esc(g.path)}">${this._esc(g.name)}</span>`;
         }
@@ -459,13 +479,13 @@ class Sidebar {
         let html = this._secHead('closed', 'Fechados recentemente', `<span class="count">${total}</span>`, 'closed-head',
             ' title="últimas 24h: ↺ traz de volta"');
         if (this._isCollapsed('closed')) return html;
-        html += `<div class="closed-list">`;
+        html += `${PIECE}<div class="closed-list">`;
         for (const { item: it, tabs } of rc.tasks) {
             const n = Number.isInteger(it.number) ? `<span class="wi-num">CM-${it.number}</span>` : '';
             const tabsTxt = tabs.length ? ` · ${tabs.length} aba${tabs.length === 1 ? '' : 's'}` : '';
             html += `<div class="closed-row closed-task" title="${this._esc(it.title)}">`;
             html += `<span class="closed-ico">✓</span>${n}<span class="closed-nm">${this._esc(it.title)}</span>`;
-            html += `<span class="closed-ago">${wiWaitingElapsed(it.closed_at)}${tabsTxt}</span>`;
+            html += `<span class="closed-ago" data-live>${wiWaitingElapsed(it.closed_at)}${tabsTxt}</span>`;
             html += `<span class="closed-revive" data-revivewi="${it.id}" title="reabrir a task${tabs.length ? ' e as abas dela' : ''}">↺</span></div>`;
         }
         for (const tab of rc.tabs) {
@@ -474,7 +494,7 @@ class Sidebar {
                 || ((tab.terminal_type || 'claude') === 'claude' && !tab.last_message_time);
             html += `<div class="closed-row closed-tab" title="${this._esc(`${nm} · ${tab.path || ''}${fresh ? ' (sem sessão: abre nova)' : ''}`)}">`;
             html += `<span class="closed-ico">▢</span><span class="closed-nm">${this._esc(nm)}</span>`;
-            html += `<span class="closed-ago">${wiWaitingElapsed(tab.closed_at)}</span>`;
+            html += `<span class="closed-ago" data-live>${wiWaitingElapsed(tab.closed_at)}</span>`;
             html += `<span class="closed-revive" data-revivetab="${this._esc(tab.id)}" title="reabrir a aba${fresh ? '' : ' (retoma a conversa)'}">↺</span></div>`;
         }
         html += `</div>`;
@@ -508,8 +528,9 @@ class Sidebar {
     }
 
     // ---------- events ----------
-    _bindEvents() {
-        const q = sel => this.container.querySelectorAll(sel);
+    /** Listeners of the elements under `root`: the container, or one piece just rebuilt. */
+    _bindEvents(root = this.container) {
+        const q = sel => root.querySelectorAll(sel);
 
         // caret dos cabeçalhos: colapsa/expande a seção. Cliques no ＋ não contam.
         q('.sec-head[data-togglesec]').forEach(el => el.addEventListener('click', (e) => {
@@ -624,12 +645,12 @@ class Sidebar {
         }));
         q('.chip[data-addgroup]').forEach(el => el.addEventListener('click', () => this.app.addGroup()));
 
-        this._bindDrag();
+        this._bindDrag(root);
     }
 
     /** Reorder work items by dragging a card. sort_order is the priority axis (≠ tab order). */
-    _bindDrag() {
-        this.container.querySelectorAll('.wi[data-wi]').forEach(card => {
+    _bindDrag(root) {
+        root.querySelectorAll('.wi[data-wi]').forEach(card => {
             card.addEventListener('dragstart', (e) => {
                 this._dragId = card.dataset.wi;
                 this._dragSec = card.dataset.sec || null;

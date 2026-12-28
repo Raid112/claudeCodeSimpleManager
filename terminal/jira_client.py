@@ -13,10 +13,12 @@ Endpoints (Jira Cloud REST v3):
 """
 
 import re
-
-import httpx
+from typing import TYPE_CHECKING
 
 from terminal import secrets_store
+
+if TYPE_CHECKING:
+    import httpx   # at run time only when a request is made: it takes longer to import than the app
 
 CLOUD_ID = "5574e58b-e70b-4fe9-a7e2-b5be1dc6e2a7"  # already resolved
 SITE = "https://mautomacao.atlassian.net"          # human-facing (browse links)
@@ -48,7 +50,8 @@ def available() -> bool:
     return secrets_store.jira_creds() is not None
 
 
-def _client() -> httpx.Client:
+def _client() -> "httpx.Client":
+    import httpx
     creds = secrets_store.jira_creds()
     if creds is None:
         raise RuntimeError("Jira credentials missing (secrets.json)")

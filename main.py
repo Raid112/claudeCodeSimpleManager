@@ -81,13 +81,32 @@ if SDK_MODE:
     os.environ["CLAUDEMANAGER_INSTANCE"] = "sdk"
 
 
+import socketserver
+import threading
+import time
+
+
+def _load_dotnet():
+    """pywebview's .NET side is most of the import time and runs outside the GIL: load it
+    beside our own modules. main() meets it again in _patch_clipboard_permissions."""
+    try:
+        import webview.platforms.edgechromium  # noqa: F401
+    except Exception:
+        pass   # the real import reports it
+
+
 import webview
+
+if __name__ == "__main__":
+    threading.Thread(target=_load_dotnet, name="load-dotnet", daemon=True).start()
+
+from terminal import pty_manager as pty_manager_module
 from terminal.pty_manager import PtyManager
 from terminal.ws_server import WebSocketServer
 from terminal.hot_reload import Host
 from terminal.hooks_settings import generate_hooks_settings
-from terminal.hook_state import gc_orphans
-from terminal import work_items, jira_client, teams_graph, ui_log
+from terminal.hook_state import gc_orphans, get_data_dir
+from terminal import priority, push, work_items, ui_log
 from api.bridge import Bridge, _load_config
 
 
@@ -113,6 +132,29 @@ def _patch_clipboard_permissions():
             sender.CoreWebView2.PermissionRequested += on_permission_requested
 
     EdgeChrome.on_webview_ready = patched_on_webview_ready
+
+
+# WebView2 runs Edge's component updater and background requests in every app that embeds it, for a
+# profile that is thrown away when the window closes. This one only shows its own local page:
+# without them the idle browser process costs an eighth (0.13 instead of 1.0 ms of CPU a second).
+_BROWSER_ARGS = "--disable-component-update --disable-background-networking"
+
+
+def _start_window(debug: bool) -> None:
+    """webview.start() with _BROWSER_ARGS, through the variable WebView2 reads when it creates its
+    environment. Gone once the page is up: the tabs' programs inherit ours."""
+    name = "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"
+    before = os.environ.get(name)
+    os.environ[name] = f"{before} {_BROWSER_ARGS}" if before else _BROWSER_ARGS
+
+    def restore():
+        if before is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = before
+
+    webview.windows[0].events.loaded += restore
+    webview.start(debug=debug)
 
 
 WINDOW_TITLES = ("Claude Code Launcher", "Claude Code Launcher (SDK)")
@@ -146,6 +188,35 @@ def _ensure_single_instance() -> bool:
     return True
 
 
+# Chores no one waits for start once the tabs of the last session are up.
+AFTER_BOOT_S = 15.0
+
+
+def _after_boot():
+    if SDK_MODE:
+        # The first prompt needs the SDK, and importing it takes seconds on a busy machine.
+        from terminal.sdk_session import preload_sdk
+        preload_sdk()
+    time.sleep(AFTER_BOOT_S)
+    try:
+        work_items.gc_events()  # drop event partitions older than 60 days
+    except Exception:
+        pass
+    ui_log.gc()  # UI diagnostics: keep a week (see terminal/ui_log.py)
+
+    # Warm up the Teams Graph token so a fresh machine (no MSAL cache) gets its one-time
+    # device-code login without blocking app boot. With a valid cache this is a silent
+    # refresh; with none it prints the device-flow prompt to the console. No-op when Graph
+    # creds are absent.
+    try:
+        from terminal import teams_graph
+        if teams_graph.available():
+            teams_graph.ensure_auth()
+            teams_graph.list_recent()  # warm the link-popover cache so first open is instant
+    except Exception:
+        pass
+
+
 def main():
     if not _ensure_single_instance():
         return
@@ -160,41 +231,18 @@ def main():
     except Exception as e:
         print(f"Hook settings setup failed; status falls back to heuristic: {e}")
         hooks_settings_path = None
-    try:
-        gc_orphans()
-    except Exception:
-        pass
-    try:
-        work_items.gc_events()  # drop event partitions older than 60 days
-    except Exception:
-        pass
-    ui_log.gc()  # UI diagnostics: keep a week (see terminal/ui_log.py)
     ui_log.log("app.start", src="py")
-
-    # Warm up the Teams Graph token off the main thread so a fresh machine (no MSAL cache)
-    # gets its one-time device-code login without blocking app boot. With a valid cache this
-    # is a silent refresh; with none it prints the device-flow prompt to the console. No-op
-    # when Graph creds are absent. list_recent() stays best-effort regardless.
-    try:
-        import threading
-        from terminal import teams_graph
-        if teams_graph.available():
-            def _warm_teams():
-                teams_graph.ensure_auth()
-                try:
-                    teams_graph.list_recent()  # warm the link-popover cache so first open is instant
-                except Exception:
-                    pass
-            threading.Thread(target=_warm_teams, daemon=True).start()
-    except Exception:
-        pass
+    config = _load_config()
+    boost = config.get("priority_boost") is not False
+    if boost:
+        priority.raise_self()   # see terminal/priority.py
 
     # Claude Code mod (Docs/plans/2026-10-19-ClaudeManagerMod.md): with
     # config.json -> claude_mod.enabled, claude tabs load mods/claudemanager-bridge
     # and report state over a loopback endpoint instead of the --settings hooks.
     # Any failure here leaves every tab on the hooks path.
     mod_bridge, mod_dir, hello_timeout_s = None, None, 30.0
-    claude_mod = _load_config().get("claude_mod") or {}
+    claude_mod = config.get("claude_mod") or {}
     # Na instância SDK o listener sobe sempre: é ele que serve as task tools (POST /mcp) pras
     # abas SDK, passadas como mcp_servers (sdk_session._options). O mod em si não é carregado.
     if claude_mod.get("enabled") or SDK_MODE:
@@ -215,15 +263,17 @@ def main():
         mod_dir = None  # abas powershell/codex seguem no PTY com hooks
 
     # Initialize PTY manager and WebSocket server
+    pty_manager_module.USE_CONPTY = config.get("pty_backend") != "winpty"
     sdk_options = None
     if SDK_MODE:
         # config.json -> "sdk": {"permission_mode", "code_mode", "model", "effort"}: tudo opcional e
         # só pra contrariar o ~/.claude/settings.json; sem nada a aba SDK é o mesmo Claude Code do TUI.
-        sdk_options = dict(_load_config().get("sdk") or {})
+        sdk_options = dict(config.get("sdk") or {})
     pty_manager = PtyManager(hooks_settings_path=hooks_settings_path, mod_bridge=mod_bridge,
                              mod_dir=mod_dir, hello_timeout_s=hello_timeout_s,
                              sdk_options=sdk_options)
     ws_server = WebSocketServer(pty_manager, host="127.0.0.1", port=0)
+    ws_server.booster = priority.Booster(enabled=boost)
     ws_server.start()
 
     print(f"WebSocket server running on port {ws_server.actual_port}")
@@ -233,17 +283,49 @@ def main():
     # without touching the tabs. Each one fails closed on its own: the desktop app
     # stays usable with the agent path off. Tokens are never printed.
     host = Host(pty_manager, mod_bridge, lambda: sys.modules["api.bridge"]._load_config())
-    host.start_services()
 
     # Create bridge (JS API)
     bridge = Bridge(pty_manager, ws_server)
-    # The publisher fails closed and *stays* closed on a configuration error (a wrong
-    # secret or a missing route cannot be fixed by retrying). That is only an
-    # improvement over silent retries if the operator can see it, so hand the
-    # instance to the bridge for read-only status exposure.
-    bridge.set_hermes_publisher(host.publisher)
     bridge.set_host(host)
     host.bridge = bridge
+
+    # Changes go to the page as they happen (terminal/push.py): tab lifecycle from the
+    # manager, everything on disk (hook states, work items, decisions) from the watcher.
+    # The reads go through the bridge by name so a soft reload's new code answers them.
+    ws_server.reader = lambda name: getattr(bridge, name)()
+    ws_server.log_sink = ui_log.append
+    pty_manager.on_change = lambda: ws_server.hub.notify("terminals")
+    watcher = push.watch_data_dir(ws_server.hub, get_data_dir())
+    host.events_watched = watcher is not None
+    ws_server.watched = lambda: watcher is not None and watcher.running
+    if watcher is None:
+        ui_log.log("push.watch.failed", src="py")
+    ws_server.hub.subscribe(lambda topic: host.event_logged() if topic == push.EVENTS else None)
+
+    # The services start beside the window; tabs wait for them (Bridge.services_ready).
+    bridge.services_ready = threading.Event()
+
+    def start_services():
+        try:
+            gc_orphans()   # before any tab exists: it also removes stray temp files
+            host.start_services()
+            # The publisher fails closed and *stays* closed on a configuration error (a wrong
+            # secret or a missing route cannot be fixed by retrying). That is only an
+            # improvement over silent retries if the operator can see it, so hand the
+            # instance to the bridge for read-only status exposure.
+            bridge.set_hermes_publisher(host.publisher)
+        except Exception as exc:
+            print(f"Services failed to start: {exc}")
+        finally:
+            bridge.services_ready.set()
+
+    services_thread = threading.Thread(target=start_services, name="services", daemon=True)
+    services_thread.start()
+    threading.Thread(target=_after_boot, name="after-boot", daemon=True).start()
+
+    # pywebview's page server wakes twice a second to see whether it should stop. Nobody asks
+    # it to; ours have their own way (terminal/quiet_server.py).
+    socketserver.BaseServer.serve_forever.__defaults__ = (3600.0,)
 
     # Create pywebview window
     web_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
@@ -265,7 +347,10 @@ def main():
             bridge.save_sessions_from_backend()
         except Exception:
             pass
+        services_thread.join(5)
         host.stop_services()
+        if watcher is not None:
+            watcher.stop()
         try:
             ws_server.stop()
         except Exception:
@@ -287,7 +372,7 @@ def main():
     # DevTools only when asked for (CLAUDEMANAGER_DEBUG=1). It used to open with every
     # window, which is a request inspector nobody asked for on every launch; the UI log
     # in %LOCALAPPDATA%\ClaudeManager\logs covers the diagnostics it was there for.
-    webview.start(debug=os.environ.get("CLAUDEMANAGER_DEBUG") == "1")
+    _start_window(debug=os.environ.get("CLAUDEMANAGER_DEBUG") == "1")
 
 
 if __name__ == "__main__":

@@ -41,6 +41,16 @@ B.Bridge.save_sessions_from_backend(fake)
 t = B._load_sessions()["tabs"][0]
 check("backend preserva nome e timer", t["custom_name"] == "meu nome" and t["last_message_time"] == 123 and t["claude_session_id"] == "c2")
 
+# ordem da barra é a do arquivo, não a de abertura (a aba ativa abre primeiro); aba nova vai pro fim
+def tab(key):
+    return SimpleNamespace(group_name="g", path="C:/x", claude_session_id=key, agent_session_id=key,
+                           session_key=key, terminal_type="claude")
+B._save_sessions({"tabs": [{"session_key": k} for k in ("a", "b", "c")], "active_tab_index": 0})
+fake.pty_manager.sessions = {k: tab(k) for k in ("c", "nova", "b", "a")}
+B.Bridge.save_sessions_from_backend(fake)
+check("ordem das abas preservada", [t["session_key"] for t in B._load_sessions()["tabs"]] == ["a", "b", "c", "nova"])
+B._save_sessions({"tabs": [t], "active_tab_index": 0})
+
 # vazio legítimo (fechou a última aba) continua vazio e não mexe no last-good
 B._save_sessions({"tabs": [], "active_tab_index": 0})
 check("vazio legítimo carrega vazio", B._load_sessions()["tabs"] == [])

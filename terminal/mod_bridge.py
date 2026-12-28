@@ -25,7 +25,9 @@ import json
 import secrets
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
+
+from terminal.quiet_server import QuietHTTPServer
 
 MAX_BODY = 64 * 1024
 TOKEN_HEADER = "X-CM-Tab-Token"
@@ -83,7 +85,7 @@ class ModBridgeServer:
         self.mcp = mcp
         self.host = host
         self.port = port
-        self._server: ThreadingHTTPServer | None = None
+        self._server: QuietHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
     @property
@@ -175,8 +177,7 @@ class ModBridgeServer:
                     return self._reply(500, {"error": type(exc).__name__})
                 self._reply(200, {"ok": True})
 
-        self._server = ThreadingHTTPServer((self.host, self.port), Handler)
-        self._server.daemon_threads = True
+        self._server = QuietHTTPServer((self.host, self.port), Handler)
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
         self._thread.start()
 

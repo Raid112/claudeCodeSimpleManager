@@ -7,8 +7,8 @@
  * - The prompt is the primary content: full text, multiline, selectable, never
  *   truncated. Session/work item/risk/expiry sit in a compact header; hash,
  *   ids, trace and version lineage live behind a <details> section.
- * - The 2s poll in app.js used to blow away and rebuild the whole DOM tree
- *   every tick, destroying text selection and scroll position inside a long
+ * - Every refresh used to blow away and rebuild the whole DOM tree,
+ *   destroying text selection and scroll position inside a long
  *   prompt. render() is now keyed by decision_id: existing card nodes are
  *   reused and only their changed fields are patched. On top of that, a poll-
  *   triggered patch is SKIPPED entirely for a card that currently holds a
@@ -90,10 +90,28 @@ class AgentApprovals {
         this._shell = null;
     }
 
-    /** True while an approve/retry call is in flight. app.js's 2s poll skips a
-     * refresh while this is true so it cannot race the dispatch (Task 3 step 9). */
+    /** True while an approve/retry call is in flight. App._tick skips a refresh
+     * while this is true so it cannot race the dispatch (Task 3 step 9). */
     get dispatchInFlight() {
         return this._pendingClick.size > 0;
+    }
+
+    /** Cards on screen hold an operator capability that expires: they are read again now and
+     * then. With none there is nothing to ask until the backend says something changed. */
+    get needsRenewal() {
+        return this.decisions.length > 0;
+    }
+
+    /** Pushed by the backend when the decision journal, the emergency stop or the publisher
+     * changed. It says how many decisions are pending, never which: the list carries operator
+     * capabilities and comes through the bridge. */
+    onChange({ pending, control, publisher }) {
+        if (pending || this.decisions.length) return this.refresh();
+        if (this.dispatchInFlight) return undefined;
+        this.control = control || this.control;
+        this.publisherStatus = publisher || null;
+        this.render();
+        return undefined;
     }
 
     async refresh() {

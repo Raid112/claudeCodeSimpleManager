@@ -1083,6 +1083,18 @@ body.col-resizing {
     width: 100%;
     height: 100%;
 }
+/* The cursor blinks through CursorBlink (web/js/terminal.js). xterm's own blink, which a program can
+   also turn on (DECSCUSR), is an endless animation: 60 styled frames a second in an idle window. */
+.xterm .xterm-cursor { animation: none !important; }
+/* The focused helper textarea has a caret of its own, never visible, and each of its blinks drew a
+   frame too. */
+.xterm .xterm-helper-textarea { caret-animation: manual; }
+.composer-textarea.caret-still { caret-animation: manual; }   /* Composer._blinkCaret */
+.xterm.cursor-off .xterm-cursor {
+    box-shadow: none !important;
+    background-color: transparent !important;
+    color: inherit !important;
+}
 .xterm-viewport::-webkit-scrollbar {
     width: 6px;
 }

@@ -23,7 +23,7 @@ from terminal.mod_bridge import TabModState
 from terminal.agent_contracts import (
     ACTION_SEND_PROMPT, EXECUTION_SENT, EXECUTION_UNKNOWN, STATUS_APPROVED, STATUS_EXPIRED,
 )
-from terminal import agent_decisions, ui_log
+from terminal import agent_decisions, conpty, ui_log
 from terminal.input_protocol import prepare_composer_message, InputProtocolError
 from terminal.session_registry import SessionRegistry
 from terminal.session_support import (
@@ -52,6 +52,30 @@ _DIALOG_RE = re.compile(r"Do you want to|Would you like to proceed|Esc to cancel
 _CURSOR_COL_RE = re.compile(r"\x1b\[\d*[GC]")
 _ANSI_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;?<>=]*[ -/]*[@-~]|\x1b.")
 OUTPUT_TAIL = 16384
+# Output kept for a tab whose websocket is away (page reloading, reconnecting). Past this the
+# reader stops and the child blocks on its pipe, which is what happened from the first byte
+# when only the websocket read the PTY.
+OUTPUT_BUFFER_MAX = 8 * 1024 * 1024
+# A program that just started is read as it writes, wherever its tab is: it may be asking the
+# terminal what it can do.
+STARTUP_LIVE_S = 20.0
+# A program whose reader rests (set_pace) must never fill the pipe, or it would wait for us.
+# Rests start short and double only while less than a quarter of the pipe piles up in one.
+ROOM_BYTES = conpty.PIPE_BYTES // 4
+FIRST_REST_S = 0.25   # after a quiet spell
+FLOW_REST_S = 0.02    # it is printing faster than that
+# config.json "pty_backend": "winpty" goes back to pywinpty's own reader (main.py).
+USE_CONPTY = True
+_winpty = winpty   # tests put a fake in `winpty`
+
+
+def _new_pty(cols: int, rows: int):
+    if USE_CONPTY and winpty is _winpty:
+        try:
+            return conpty.PTY(cols, rows)
+        except Exception as exc:
+            ui_log.log("pty.conpty.failed", src="py", error=f"{type(exc).__name__}: {exc}"[:200])
+    return winpty.PTY(cols, rows)
 
 
 def shows_permission_dialog(output: str) -> bool:
@@ -145,9 +169,23 @@ class PtySession:
         self.hello_timeout_s = hello_timeout_s
         self.mode = "mod" if (mod_bridge and mod_dir and terminal_type == "claude") else "hooks"
         self.mod: TabModState | None = None
-        # True only while restart() swaps the PTY: the ws reader polls is_alive between
-        # reads, and the old process dying mid-swap must not close the tab's websocket.
+        # True only while restart() swaps the PTY: the ws reader checks is_alive when it is
+        # woken, and the old process dying mid-swap must not close the tab's websocket.
         self._respawning = False
+        # Output by event: from the first add_output_listener on, a thread blocks in the PTY
+        # read (no wakeups while the child is quiet) and read() drains what it collected.
+        self._out_cond = threading.Condition()
+        self._out_chunks: list[str] = []
+        self._out_pending = 0
+        self._listeners: list = []
+        self._evented = False
+        self._closed = False
+        self._pace = 0.0                  # set_pace
+        self._hurry = threading.Event()   # a shorter pace came while the reader was waiting
+        self._live_until = 0.0            # STARTUP_LIVE_S after the last spawn
+        self._nap = FIRST_REST_S          # the reader's last rest
+        self._reader: threading.Thread | None = None
+        self.on_change = None   # called when the process ends (PtyManager: push to the UI)
         # Suspended = registered tab (same id, session_key, websocket) with no process
         # underneath: a parked ("aguardando") task's tab costs ~2 GB of commit per
         # claude + MCP tree for nothing. wake() resumes it with --resume.
@@ -158,6 +196,145 @@ class PtySession:
             self.pty = None
         else:
             self.pty = self._spawn(cols, rows, continue_session, resume)
+
+    # ---------- output by event ----------
+    def add_output_listener(self, listener) -> None:
+        """`listener()` runs on the reader thread when there is something to read() after the
+        last read() left nothing, and when the process ends. It must only hand over."""
+        with self._out_cond:
+            self._listeners.append(listener)
+            self._evented = True
+        self._start_reader()
+
+    def remove_output_listener(self, listener) -> None:
+        with self._out_cond:
+            if listener in self._listeners:
+                self._listeners.remove(listener)
+
+    def set_pace(self, every: float) -> None:
+        """Read what the program prints at most every `every` seconds; 0 = as it comes. In
+        between it waits in the pipe (terminal/conpty.py) and then arrives as one piece, so a tab
+        nobody is looking at costs one wakeup per beat instead of one per frame it draws."""
+        faster, self._pace = every < self._pace, every
+        if faster:
+            self._hurry.set()
+
+    def _signal(self) -> None:
+        with self._out_cond:
+            listeners = list(self._listeners)
+        for listener in listeners:
+            try:
+                listener()
+            except Exception:
+                pass   # a websocket that just went away
+
+    def _start_reader(self) -> None:
+        pty = self.pty
+        with self._out_cond:
+            if not self._evented or pty is None or self._closed:
+                return
+            current = self._reader
+            if current is not None and current.is_alive() and getattr(current, "pty", None) is pty:
+                return
+            thread = threading.Thread(target=self._read_loop, args=(pty,),
+                                      name=f"pty-{self.id}", daemon=True)
+            thread.pty, thread.retired = pty, False
+            self._reader = thread
+            thread.start()   # inside: is_alive() above must not see it unstarted
+
+    def _retire_reader(self) -> None:
+        """The process was replaced or put away. Its reader holds the PTY while it blocks, and
+        something that outlived the process tree (a server started detached) keeps the console
+        open: without this it would go on, printing into the tab's next process. The reader's
+        exit drops the last reference, which closes the console."""
+        reader = self._reader
+        if reader is None or reader is threading.current_thread():
+            return
+        reader.retired = True
+        with self._out_cond:
+            self._out_cond.notify_all()
+        # Repeated because a cancel between two reads cancels nothing.
+        for _ in range(100):
+            pty = getattr(reader, "pty", None)
+            if pty is None or not reader.is_alive():
+                break
+            self._hurry.set()   # waiting for its beat
+            try:
+                pty.cancel_io()
+            except Exception:
+                break
+            pty = None
+            reader.join(0.02)
+        self._hurry.clear()
+
+    def _read_loop(self, pty) -> None:
+        empty = drained = 0
+        me = threading.current_thread()
+        while not self._closed and not me.retired:
+            asked = time.monotonic()
+            try:
+                data = pty.read(True)   # blocks with the GIL released
+            except Exception:
+                break                   # the process ended, or kill() cancelled the read
+            if me.retired:
+                break
+            if data:
+                empty = 0
+                self._take_output(pty, data)
+                drained += len(data)
+                if len(data) < conpty.READ_BYTES // 2:   # that was all there was
+                    self._rest(drained, quiet=time.monotonic() - asked > FIRST_REST_S)
+                    drained = 0
+            else:                       # half a character; anything else must not spin
+                empty += 1
+                time.sleep(min(0.05, 0.001 * empty))
+        me.pty = None
+        if self._closed:
+            # kill(): dropping the last reference closes the pseudo console, which ends
+            # whatever still runs in it. Here, so a slow close never holds the event loop.
+            self.pty = None
+            return
+        # The pipe can break a moment before the process counts as dead.
+        deadline = time.monotonic() + 2.0
+        while self.pty is pty and not self._respawning and time.monotonic() < deadline:
+            try:
+                if not pty.isalive():
+                    break
+            except Exception:
+                break
+            time.sleep(0.02)
+        if self.pty is pty and not self._respawning:
+            self._signal()
+            if self.on_change is not None:
+                self.on_change()
+
+    def _rest(self, drained: int, quiet: bool) -> None:
+        """Between two reads, at the tab's pace. Every tab rests until the same beat: one
+        wakeup of the websocket loop and of the page for all of them."""
+        pace, now = self._pace, time.monotonic()
+        if not pace or now < self._live_until:
+            return
+        nap = FLOW_REST_S if drained > ROOM_BYTES else FIRST_REST_S if quiet else 2 * self._nap
+        self._nap = min(nap, pace)
+        if self._hurry.wait(min(self._nap, pace - now % pace)):
+            self._hurry.clear()
+
+    def _take_output(self, pty, data: str) -> None:
+        with self._out_cond:
+            first = not self._out_chunks
+            self._out_chunks.append(data)
+            self._out_pending += len(data)
+            self._note_output(data)
+        if first:
+            self._signal()
+        with self._out_cond:
+            while (self._out_pending > OUTPUT_BUFFER_MAX and self.pty is pty and not self._closed
+                   and not threading.current_thread().retired):
+                self._out_cond.wait(1.0)
+
+    def _note_output(self, data: str) -> None:
+        self._out_total += len(data)
+        self._out_tail = (self._out_tail + data)[-OUTPUT_TAIL:]
 
     @property
     def resume_id(self) -> str | None:
@@ -176,7 +353,8 @@ class PtySession:
         self._out_tail = ""
         self._out_total = 0
         self._tool_marks: dict[str, int] = {}
-        pty = winpty.PTY(cols, rows)
+        pty = _new_pty(cols, rows)
+        self._live_until = time.monotonic() + STARTUP_LIVE_S
         extra_env = None
         if self.mode == "mod":
             # A fresh token per process: issuing revokes the previous one, so a
@@ -229,6 +407,7 @@ class PtySession:
         self._respawning = True
         try:
             _kill_tree(self.pty)
+            self._retire_reader()
             delete_state(self.id)  # the new process is idle until its first hook
             resume_id = self.claude_session_id if self.terminal_type == "claude" else self.agent_session_id
             self.pty = self._spawn(
@@ -242,6 +421,7 @@ class PtySession:
                        resumed=bool(resume_id))
         finally:
             self._respawning = False
+            self._start_reader()
 
     def suspend(self) -> bool:
         """Kill the process tree and keep the tab. is_alive stays True while suspended,
@@ -253,6 +433,7 @@ class PtySession:
         self.suspended = True
         pty, self.pty = self.pty, None
         _kill_tree(pty)
+        self._retire_reader()
         self.mod = None
         if self.mod_bridge is not None:
             try:
@@ -278,6 +459,7 @@ class PtySession:
             ui_log.log("pty.wake", src="py", session=self.id, cols=cols, rows=rows)
         finally:
             self._respawning = False
+            self._start_reader()
         return True
 
     def cpu_snapshot(self) -> dict | None:
@@ -324,6 +506,16 @@ class PtySession:
             return False
 
     def read(self) -> str:
+        """Everything printed since the last call, "" when there is nothing. Never blocks."""
+        if self._evented:
+            with self._out_cond:
+                if not self._out_chunks:
+                    return ""
+                data = "".join(self._out_chunks)
+                self._out_chunks.clear()
+                self._out_pending = 0
+                self._out_cond.notify_all()
+            return data
         if self.pty is None:
             return ""
         try:
@@ -331,8 +523,7 @@ class PtySession:
         except Exception:
             return ""
         if data:
-            self._out_total += len(data)
-            self._out_tail = (self._out_tail + data)[-OUTPUT_TAIL:]
+            self._note_output(data)
         return data
 
     def track_tool(self, event: str, tool_use_id: str | None) -> None:
@@ -344,6 +535,9 @@ class PtySession:
             self._tool_marks.clear()
 
     def permission_dialog_shown(self, tool_use_id: str | None) -> bool:
+        if self._pace:   # off screen: what it drew may still be in the pipe
+            self._hurry.set()
+            time.sleep(0.05)
         tail = self._out_tail
         mark = self._tool_marks.get(tool_use_id) if tool_use_id else None
         if mark is None:
@@ -378,12 +572,27 @@ class PtySession:
                        error=f"{type(exc).__name__}: {exc}")
 
     def kill(self):
-        if self.pty is None:
+        pty, reader = self.pty, self._reader
+        self._closed = True
+        self._hurry.set()   # a reader waiting for its beat
+        with self._out_cond:
+            self._out_cond.notify_all()
+        if pty is None:
             return
         try:
-            self.pty.write("exit\r\n")
+            pty.write("exit\r\n")
         except Exception:
             pass
+        # The reader holds the PTY while it blocks: without this the closed tab's process
+        # would live on. Repeated because a cancel between two reads cancels nothing.
+        for _ in range(50):
+            if reader is None or not reader.is_alive():
+                break
+            try:
+                pty.cancel_io()
+            except Exception:
+                break
+            reader.join(0.02)
 
 
 class PtyManager:
@@ -401,6 +610,10 @@ class PtyManager:
         if mod_bridge is not None:
             mod_bridge.sink = self
         self.registry = SessionRegistry()
+        # Called when what get_all_sessions() answers may have changed for a reason no file
+        # records (tab opened/closed/suspended, process exit, mod hello and usage). The hook
+        # state files are watched on disk (terminal/push.py).
+        self.on_change = None
         # process_exited producer (Hermes plan Task 4): report-once set + its
         # own lock, guarding get_all_sessions() against double-emitting when
         # the pywebview poll thread and an agent_gateway handler thread call
@@ -443,9 +656,7 @@ class PtyManager:
             session = SdkSession(session_id, group_name, path, claude_session_id=claude_session_id,
                                  session_key=session_key, resume=resume, options=self.sdk_options,
                                  mod_bridge=self.mod_bridge)
-            self.sessions[session_id] = session
-            self.registry.register(session)
-            return session
+            return self._add_session(session)
 
         codex_root = _codex_sessions_root()
         codex_before = set(codex_root.rglob("*.jsonl")) if terminal_type == "codex" and codex_root.exists() else set()
@@ -471,8 +682,7 @@ class PtyManager:
             hello_timeout_s=self.hello_timeout_s,
             suspended=suspended,
         )
-        self.sessions[session_id] = session
-        self.registry.register(session)
+        self._add_session(session)
         if terminal_type in {"codex", "opencode"} and not agent_session_id and not session.suspended:
             thread = threading.Thread(
                 target=self._discover_agent_session,
@@ -482,8 +692,22 @@ class PtyManager:
             thread.start()
         return session
 
-    @staticmethod
+    def _add_session(self, session):
+        session.on_change = self._changed
+        self.sessions[session.id] = session
+        self.registry.register(session)
+        self._changed()
+        return session
+
+    def _changed(self) -> None:
+        if self.on_change is not None:
+            try:
+                self.on_change()
+            except Exception:
+                pass
+
     def _discover_agent_session(
+        self,
         session: PtySession,
         codex_root: Path,
         codex_before: set[Path],
@@ -504,6 +728,7 @@ class PtyManager:
                     self.registry.refresh_aliases(session)
                 except ValueError:
                     pass
+                self._changed()
                 return
             if not session.is_alive:
                 return
@@ -519,6 +744,7 @@ class PtyManager:
         with self.registry.lock_for(session.session_key):
             session.restart(cols, rows, mode=mode)
         self._cpu_samples.pop(session_id, None)
+        self._changed()
         return True
 
     # ---------- suspend / wake (parked tasks' tabs) ----------
@@ -581,6 +807,7 @@ class PtyManager:
             if st and st.get("status") in ("running", "tooluse"):
                 return "busy"
             session.suspend()
+        self._changed()
         return "suspended"
 
     def wake_session(self, session_id: str, cols: int | None = None, rows: int | None = None) -> bool:
@@ -590,6 +817,7 @@ class PtyManager:
         with self.registry.lock_for(session.session_key):
             woke = session.wake(cols, rows)
         self._cpu_samples.pop(session_id, None)
+        self._changed()
         return woke
 
     def _ensure_awake(self, session: "PtySession") -> None:
@@ -620,6 +848,7 @@ class PtyManager:
             "engine_version": str(body.get("engine_version") or "")[:40],
             "ts": time.time(),
         }
+        self._changed()
 
     def on_event(self, tab_id: str, body: dict) -> None:
         session = self.sessions.get(tab_id)
@@ -660,6 +889,7 @@ class PtyManager:
             "cost_usd": cost.get("usd"),
             "ts": time.time(),
         }
+        self._changed()
 
     def close_session(self, session_id: str):
         session = self.sessions.get(session_id)
@@ -679,6 +909,7 @@ class PtyManager:
                 # is just hygiene against an unbounded set over the app's lifetime,
                 # not a correctness requirement.
                 self._exit_reported.discard(session.session_key)
+            self._changed()
 
     def _maybe_report_exit(self, session: "PtySession", alive: bool) -> None:
         """Emit exactly one ``process_exited`` event for an UNEXPECTED PTY

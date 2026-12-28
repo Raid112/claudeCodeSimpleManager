@@ -19,22 +19,26 @@ import os
 import json
 import time
 import uuid
-import tempfile
 from pathlib import Path
+
+from terminal.files import ensure_dir, file_sig
+
+
+_DATA_DIRS: dict = {}   # LOCALAPPDATA value -> data dir (tests move the variable)
 
 
 def get_data_dir() -> Path:
     """Writable app data dir. %LOCALAPPDATA%\\ClaudeManager, fallback ~/.claudemanager."""
     base = os.environ.get("LOCALAPPDATA")
-    d = (Path(base) / "ClaudeManager") if base else (Path.home() / ".claudemanager")
-    d.mkdir(parents=True, exist_ok=True)
+    d = _DATA_DIRS.get(base)
+    if d is None:
+        d = _DATA_DIRS[base] = ensure_dir(
+            (Path(base) / "ClaudeManager") if base else (Path.home() / ".claudemanager"))
     return d
 
 
 def _state_dir() -> Path:
-    d = get_data_dir() / "state"
-    d.mkdir(parents=True, exist_ok=True)
-    return d
+    return ensure_dir(get_data_dir() / "state")
 
 
 def state_path(session_id: str) -> Path:
@@ -70,7 +74,12 @@ def _atomic_write(path: Path, text: str) -> None:
     # Unique temp name in the same dir so os.replace is atomic on Windows even
     # with parallel tool hooks (e.g. concurrent PreToolUse) racing.
     tmp = path.with_name(f"{path.stem}.{uuid.uuid4().hex}.tmp")
-    with open(tmp, "w", encoding="utf-8") as f:
+    try:
+        f = open(tmp, "w", encoding="utf-8")
+    except FileNotFoundError:
+        path.parent.mkdir(parents=True, exist_ok=True)   # removed under a running app
+        f = open(tmp, "w", encoding="utf-8")
+    with f:
         f.write(text)
     os.replace(tmp, path)
 
@@ -143,19 +152,38 @@ def write_event(session_id: str, event_name: str, ts: float | None = None,
     _atomic_write(state_path(key), json.dumps(data))
 
 
+_STATE_CACHE: dict = {}   # path -> (file_sig, dict)
+
+
 def read_state(session_id: str) -> dict | None:
-    """Return the latest state dict, or None. Swallows the temp->replace race window."""
+    """Return the latest state dict, or None. Swallows the temp->replace race window.
+
+    One stat when nothing changed; hook processes write these files too, so the file stays
+    the source of truth and is re-read whenever its signature moves."""
     if not session_id:
         return None
+    path = str(state_path(session_id))
+    sig = file_sig(path)   # before the read: a replace in between only causes one re-read
+    if sig is None:
+        _STATE_CACHE.pop(path, None)
+        return None
+    hit = _STATE_CACHE.get(path)
+    if hit is not None and hit[0] == sig:
+        return dict(hit[1])
     try:
-        with open(state_path(session_id), "r", encoding="utf-8") as f:
-            return json.load(f)
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
     except (FileNotFoundError, json.JSONDecodeError, OSError):
         return None
+    if isinstance(data, dict):
+        _STATE_CACHE[path] = (sig, data)
+        return dict(data)
+    return data
 
 
 def delete_state(session_id: str) -> None:
     try:
+        _STATE_CACHE.pop(str(state_path(session_id)), None)
         state_path(session_id).unlink()
     except (FileNotFoundError, OSError):
         pass

@@ -17,6 +17,7 @@ import time
 import uuid
 from pathlib import Path
 
+from terminal.files import file_sig
 from terminal.hook_state import get_data_dir
 
 KEEP_S = 24 * 3600
@@ -28,6 +29,11 @@ _MUTEX = globals().get("_MUTEX") or threading.RLock()  # kept across a soft relo
 
 def _path() -> Path:
     return get_data_dir() / "recent_closed.json"
+
+
+def sig() -> tuple | None:
+    """Identifies the file's current version (terminal/ws_server.py compares it)."""
+    return file_sig(_path())
 
 
 def _load() -> list[dict]:

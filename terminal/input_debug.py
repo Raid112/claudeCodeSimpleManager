@@ -11,7 +11,9 @@ full stream) and would flood the log, so it stays opt-in behind an env var.
 Log file: %LOCALAPPDATA%\ClaudeManager\logs\terminal-io.log  (rotates to .old at 5 MB)
 """
 
+import atexit
 import os
+import threading
 import time
 
 
@@ -33,21 +35,67 @@ _LOG_FILE = os.path.join(_LOG_DIR, "terminal-io.log")
 _MAX_BYTES = 5 * 1024 * 1024  # rotate at 5 MB
 
 
+# A line used to cost makedirs + exists + getsize + open + write + close, twice per keystroke
+# and on the event loop that carries the keystroke. Lines now queue and one short-lived thread
+# writes them together: the first after FLUSH_S of quiet goes out at once, the rest of a burst
+# together FLUSH_S later. The file is closed between flushes, so it can be moved or deleted.
+FLUSH_S = 2.0
+_pending: list[str] = []
+_lock = threading.Lock()
+_flusher: threading.Thread | None = None
+
+
 def _write_line(line: str):
+    global _flusher
+    with _lock:
+        _pending.append(line)
+        if _flusher is not None:
+            return
+        _flusher = threading.Thread(target=_flush_loop, name="terminal-io-log", daemon=True)
+        thread = _flusher
     try:
-        os.makedirs(_LOG_DIR, exist_ok=True)
-        if os.path.exists(_LOG_FILE) and os.path.getsize(_LOG_FILE) > _MAX_BYTES:
-            old = _LOG_FILE + ".old"
-            try:
-                if os.path.exists(old):
-                    os.remove(old)
-                os.replace(_LOG_FILE, old)
-            except OSError:
-                pass
-        with open(_LOG_FILE, "a", encoding="utf-8") as f:
-            f.write(line + "\n")
+        thread.start()
+    except RuntimeError:  # interpreter shutting down
+        with _lock:
+            _flusher = None
+        flush()
+
+
+def _flush_loop():
+    """Write what is queued, wait, and end once a wait brought nothing new."""
+    global _flusher
+    while True:
+        flush()
+        time.sleep(FLUSH_S)
+        with _lock:
+            if not _pending:
+                _flusher = None
+                return
+
+
+def flush():
+    with _lock:
+        lines, _pending[:] = list(_pending), []
+    if not lines:
+        return
+    try:
+        try:
+            if os.path.getsize(_LOG_FILE) > _MAX_BYTES:
+                os.replace(_LOG_FILE, _LOG_FILE + ".old")
+        except OSError:
+            pass
+        try:
+            f = open(_LOG_FILE, "a", encoding="utf-8")
+        except FileNotFoundError:
+            os.makedirs(_LOG_DIR, exist_ok=True)
+            f = open(_LOG_FILE, "a", encoding="utf-8")
+        with f:
+            f.write("\n".join(lines) + "\n")
     except OSError:
         pass
+
+
+atexit.register(flush)
 
 
 _CTRL_NAMES = {0x0d: "\\r", 0x0a: "\\n", 0x09: "\\t", 0x08: "\\b", 0x7f: "\\x7f"}

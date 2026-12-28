@@ -27,10 +27,12 @@ import shutil
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
 from terminal.hook_state import write_event, get_data_dir
 from terminal import ui_log
+from terminal.transcript import find_transcript, tail_messages
 
 IDLE_RELEASE_S = 600      # sem turno por 10 min: o processo claude sai, o proximo prompt faz resume
 BG_SETTLE_S = 8           # último agent acabou e o CLI não abriu turno: a aba fica pronta depois disso
@@ -38,6 +40,7 @@ TASK_DONE = {"completed", "failed", "stopped", "killed"}
 AGENT_MSGS = ("TaskStartedMessage", "TaskProgressMessage", "TaskUpdatedMessage", "TaskNotificationMessage")
 AGENTS_MAX = 20           # agents lembrados pro snapshot (os terminados mais antigos saem primeiro)
 HISTORY_MAX = 1500        # eventos guardados pra repintar a aba ao reconectar
+HISTORY_MSGS = 400        # mensagens do transcript que uma aba restaurada repinta
 SNAPSHOT_MAX = 600
 TEXT_MAX = 20000
 INPUT_MAX = 1200
@@ -191,10 +194,19 @@ def _result_text(content) -> str:
     return _short(content)
 
 
-def _transcript_exists(session_id: str) -> bool:
-    import glob
-    root = os.path.join(os.path.expanduser("~"), ".claude", "projects")
-    return bool(glob.glob(os.path.join(glob.escape(root), "*", glob.escape(session_id) + ".jsonl")))
+# Restaurar N abas lê N transcripts: um de cada vez, na ordem de criação (a aba ativa vem
+# primeiro, Bridge.open_terminals), em vez de N threads disputando o GIL no boot.
+_history_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sdk-history")
+
+
+def preload_sdk() -> None:
+    """Importa o claude_agent_sdk (1 s ou mais) fora do caminho do primeiro prompt."""
+    def run():
+        try:
+            import claude_agent_sdk  # noqa: F401
+        except Exception as exc:
+            ui_log.log("sdk.preload.failed", src="py", error=repr(exc)[:200])
+    threading.Thread(target=run, name="sdk-preload", daemon=True).start()
 
 
 def _user_settings_env(key: str):
@@ -281,8 +293,17 @@ async def _image_prompt(text: str, images: list):
     yield {"type": "user", "message": {"role": "user", "content": content}, "parent_tool_use_id": None}
 
 
+_WARM = object()   # item da fila: conecta e não manda nada
+
+
+def _line(item) -> str:
+    """Um item da fila de saída: a linha JSON, ou a lista de pedaços de texto (_emit_delta)."""
+    return item if isinstance(item, str) else json.dumps({"t": "delta", "text": "".join(item)}, ensure_ascii=False)
+
+
 class SdkSession:
     mode = "sdk"
+    FRAME_S = 0.08   # text comes in pieces of a word or two; the page draws it at the TUI's pace
 
     def __init__(self, session_id: str, group_name: str, path: str,
                  claude_session_id: str | None = None, session_key: str | None = None,
@@ -299,7 +320,9 @@ class SdkSession:
         self.mod = None
         self.usage = None
         # Aba restaurada que nunca recebeu prompt não tem transcript: resume falharia.
-        self._resume = bool(resume) and _transcript_exists(self.claude_session_id)
+        self._transcript = find_transcript(self.claude_session_id, path) if resume else None
+        self._resume = self._transcript is not None
+        self.on_change = None        # uso/limites mudaram (PtyManager: push pra UI)
         # Nada aqui sobrescreve o settings.json por padrão: a aba SDK tem que ser o mesmo Claude
         # Code do TUI. None = o CLI decide (defaultMode, env do Code Mode); o init devolve o modo.
         self._permission_mode = options.get("permission_mode") if options.get("permission_mode") in PERMISSION_MODES else None
@@ -329,6 +352,7 @@ class SdkSession:
             except Exception:
                 self._mcp = None
         self._out = collections.deque()
+        self._listeners: list = []   # avisados quando _out deixa de estar vazio (ws_server)
         self._history: list[dict] = []
         self._lock = threading.Lock()
         self._client = None
@@ -350,12 +374,13 @@ class SdkSession:
         self._last_activity = time.monotonic()
         self._closed = False
         self._rate: dict[str, dict] = {}
+        self._warming = False        # connect adiantado na fila ou em andamento (_warm)
         self._loop = asyncio.new_event_loop()
         self._queue = None
         self._thread = threading.Thread(target=self._run_loop, name=f"sdk-{session_id}", daemon=True)
         self._thread.start()
         if self._resume:
-            threading.Thread(target=self._load_history, daemon=True).start()
+            _history_pool.submit(self._load_history)
 
     # ---------- interface do PtySession ----------
     @property
@@ -371,9 +396,54 @@ class SdkSession:
     def is_alive(self) -> bool:
         return not self._closed
 
+    @property
+    def cli_pid(self) -> int | None:
+        """Pid do processo claude desta aba, se houver um (terminal/priority.py)."""
+        proc = getattr(getattr(self._client, "_transport", None), "_process", None)
+        return getattr(proc, "pid", None)
+
     def read(self) -> str:
         with self._lock:
-            return self._out.popleft() if self._out else ""
+            return _line(self._out.popleft()) if self._out else ""
+
+    def read_batch(self) -> str:
+        """Tudo que está na fila numa mensagem só: um evento, ou uma lista JSON deles."""
+        with self._lock:
+            lines = [_line(item) for item in self._out]
+            self._out.clear()
+        return lines[0] if len(lines) == 1 else "[" + ",".join(lines) + "]" if lines else ""
+
+    def add_output_listener(self, listener) -> None:
+        with self._lock:
+            self._listeners.append(listener)
+
+    def remove_output_listener(self, listener) -> None:
+        with self._lock:
+            if listener in self._listeners:
+                self._listeners.remove(listener)
+
+    def _signal(self) -> None:
+        with self._lock:
+            listeners = list(self._listeners)
+        for listener in listeners:
+            try:
+                listener()
+            except Exception:
+                pass   # websocket que acabou de fechar
+
+    def _put(self, make, keep: dict | None = None) -> None:
+        """Põe na fila de saída `make` (a linha, ou uma função que a monta) e `keep` no histórico.
+        Tudo sob o mesmo lock: um evento está no snapshot ou vem depois dele, nunca os dois."""
+        with self._lock:
+            if keep is not None:
+                self._history.append(keep)
+                if len(self._history) > HISTORY_MAX:
+                    del self._history[: len(self._history) - HISTORY_MAX]
+            line = make() if callable(make) else make
+            first = not self._out
+            self._out.append(line)
+        if first:
+            self._signal()
 
     def write(self, data: str):
         if self._closed or not isinstance(data, str) or not data:
@@ -393,16 +463,17 @@ class SdkSession:
         if kind == "sdk.hello":
             if not self._commands:
                 self._commands = _load_cached_commands(self.path)
-            with self._lock:
-                snap = list(self._history[-SNAPSHOT_MAX:])
-                self._out.append(json.dumps({"t": "snapshot", "events": snap, "busy": self._busy or bool(self._bg),
-                                             "bg": len(self._bg), "agents": list(self._agents.values()),
-                                             "commands": self._commands}, ensure_ascii=False))
+            self._put(lambda: json.dumps({
+                "t": "snapshot", "events": self._history[-SNAPSHOT_MAX:], "busy": self._busy or bool(self._bg),
+                "bg": len(self._bg), "agents": list(self._agents.values()),
+                "commands": self._commands}, ensure_ascii=False, default=str))
             self._emit(dict(self._config(), t="config"), keep=False)
             if self._ctx:
                 self._emit(dict(self._ctx, t="ctx"), keep=False)
             elif self._client is not None and not self._busy:
                 asyncio.run_coroutine_threadsafe(self._context_usage(self._client), self._loop)
+        elif kind == "sdk.warm":
+            self._warm()
         elif kind == "sdk.config":
             asyncio.run_coroutine_threadsafe(self._configure(msg), self._loop)
         elif kind == "sdk.prompt":
@@ -447,6 +518,7 @@ class SdkSession:
         if self._closed:
             return
         self._closed = True
+        self._signal()   # o leitor do websocket acorda e vê a aba fechada
         try:
             self._loop.call_soon_threadsafe(self._abort_for_close)
             self._loop.call_soon_threadsafe(self._queue.put_nowait, None)
@@ -473,15 +545,22 @@ class SdkSession:
             task.cancel()
 
     # ---------- eventos ----------
+    def _emit_delta(self, text: str) -> None:
+        """Um pedaço do texto que está chegando. Junta no que ainda não saiu: com a aba fora da
+        tela são segundos de pedaços, e virar JSON um por um custava mais que recebê-los."""
+        with self._lock:
+            first = not self._out
+            if not first and isinstance(self._out[-1], list):
+                self._out[-1].append(text)
+            else:
+                self._out.append([text])
+        if first:
+            self._signal()
+
     def _emit(self, ev: dict, keep: bool = True) -> None:
         ev.setdefault("ts", time.time())
         line = json.dumps(ev, ensure_ascii=False, default=str)
-        with self._lock:
-            if keep:
-                self._history.append(ev)
-                if len(self._history) > HISTORY_MAX:
-                    del self._history[: len(self._history) - HISTORY_MAX]
-            self._out.append(line)
+        self._put(line, ev if keep else None)
 
     def _state(self, event: str, tool_name: str | None = None, error: bool = False) -> None:
         if self._closed:
@@ -556,7 +635,8 @@ class SdkSession:
     async def _work(self):
         while True:
             try:
-                item = await asyncio.wait_for(self._queue.get(), timeout=30)
+                # sem processo não há o que soltar: a aba parada não acorda ninguém
+                item = await asyncio.wait_for(self._queue.get(), timeout=30 if self._client is not None else None)
             except asyncio.TimeoutError:
                 if (self._client is not None and not self._busy and not self._pending and not self._bg
                         and time.monotonic() - self._last_activity > IDLE_RELEASE_S):
@@ -564,7 +644,30 @@ class SdkSession:
                 continue
             if item is None:
                 return
+            if item is _WARM:
+                await self._connect_ahead()
+                continue
             await self._run_prompt(item)
+
+    def _warm(self) -> None:
+        """O usuário começou a escrever nesta aba: sobe o processo agora, enquanto ele digita, em
+        vez de no Enter. Não gasta token (connect não manda mensagem) e o ocioso solta depois."""
+        if self._client is None and not self._busy and not self._warming and not self._closed:
+            self._warming = True
+            self._submit(_WARM)
+
+    async def _connect_ahead(self):
+        t0 = time.monotonic()
+        try:
+            if self._client is None and self._queue.empty():   # prompt já na fila conecta sozinho
+                await self._ensure_client()
+                self._last_activity = time.monotonic()
+                ui_log.log("sdk.warm", src="py", session=self.id, ms=int((time.monotonic() - t0) * 1000))
+        except Exception as exc:
+            # o prompt tenta de novo e mostra o erro
+            ui_log.log("sdk.warm.failed", src="py", session=self.id, error=repr(exc)[:200])
+        finally:
+            self._warming = False
 
     async def _release(self, note: str | None):
         client, self._client = self._client, None
@@ -636,7 +739,6 @@ class SdkSession:
         client = ClaudeSDKClient(options=self._options())
         await client.connect()
         self._client = client
-        self._resume = True
         self._loop.create_task(self._load_commands(client))
         return client
 
@@ -695,6 +797,9 @@ class SdkSession:
                 await client.query(_image_prompt(sent, images))
             else:
                 await client.query(sent)
+            # Só agora existe conversa pra retomar: um processo que subiu adiantado (_warm) e foi
+            # solto sem prompt não deixa transcript, e o --resume dele falharia pra sempre.
+            self._resume = True
             failed = await self._turn
         except Exception as exc:
             failed = True
@@ -963,7 +1068,7 @@ class SdkSession:
             delta = ev.get("delta") or {} if isinstance(ev, dict) else {}
             if (ev.get("type") == "content_block_delta" and delta.get("type") == "text_delta"
                     and not getattr(m, "parent_tool_use_id", None) and delta.get("text")):
-                self._emit({"t": "delta", "text": delta["text"]}, keep=False)
+                self._emit_delta(delta["text"])
             return False
         if name == "SystemMessage":
             data = getattr(m, "data", {}) or {}
@@ -1054,6 +1159,8 @@ class SdkSession:
                     self._rate[wkind] = {"kind": wkind, "percentUsed": round(w["utilization"] * 100, 1), "resetsAt": resets}
                 if self._rate:
                     self.usage = {"context": {}, "rate_limits": list(self._rate.values())[:4], "cost_usd": None, "ts": time.time()}
+                    if self.on_change is not None:
+                        self.on_change()
                 self._emit({"t": "rate", "kind": kind, "status": str(getattr(info, "status", "")),
                             "util": util, "resets_at": getattr(info, "resets_at", None)}, keep=False)
             return False
@@ -1132,17 +1239,18 @@ class SdkSession:
     # ---------- historico ----------
     def _load_history(self):
         """Aba restaurada: repinta a conversa a partir do transcript (o mesmo que o TUI grava)."""
+        if self._closed:
+            return
         try:
-            from claude_agent_sdk import get_session_messages
-            msgs = get_session_messages(self.claude_session_id, directory=self.path)
+            msgs = tail_messages(self._transcript, HISTORY_MSGS)
         except Exception as exc:
             ui_log.log("sdk.history.failed", src="py", session=self.id, error=repr(exc)[:200])
             return
         events = []
-        for sm in msgs[-400:]:
-            message = getattr(sm, "message", None) or {}
+        for entry in msgs:
+            message = entry.get("message") or {}
             content = message.get("content") if isinstance(message, dict) else None
-            role = getattr(sm, "type", None) or (message.get("role") if isinstance(message, dict) else None)
+            role = "user" if entry.get("type") == "user" else "assistant"
             if isinstance(content, str):
                 if role == "user" and content.strip():
                     events.append({"t": "user", "text": content[:TEXT_MAX]})
@@ -1168,8 +1276,12 @@ class SdkSession:
                     events.append({"t": "tool_result", "id": block.get("tool_use_id"),
                                    "text": _short(_result_text(block.get("content")), 4000),
                                    "is_error": bool(block.get("is_error"))})
-        with self._lock:
+        if not events:
+            return
+
+        def snapshot():
             self._history[:0] = events
-            if events:
-                self._out.append(json.dumps({"t": "snapshot", "events": self._history[-SNAPSHOT_MAX:],
-                                             "busy": self._busy}, ensure_ascii=False, default=str))
+            return json.dumps({"t": "snapshot", "events": self._history[-SNAPSHOT_MAX:],
+                               "busy": self._busy}, ensure_ascii=False, default=str)
+
+        self._put(snapshot)
